@@ -153,10 +153,6 @@ fn rx_head(
         .property("output-buffer-duration", 5_000_000u64)
         .property_from_str("start-time-selection", "first")
         .build()?;
-    if let Some(pad) = mix.static_pad("src") {
-        crate::rx_tap::watch_pcm(&pad, b'M');
-    }
-    crate::rx_tap::watch_mixer(&mix);
     let identity = ChannelMap::default();
     let tail = if branches.is_empty() { cm } else { &identity };
     let mconv = build_mconv(tail)?;
@@ -174,15 +170,6 @@ fn rx_head(
         }
     }
     Ok((pipe, lev))
-}
-
-pub fn build_rx(
-    cfg: &crate::config::PipelineCfg,
-    device: &str,
-    cm: &ChannelMap,
-    bind: &mut dyn LocalUdp,
-) -> Result<gst::Pipeline> {
-    build_rx_ports(cfg, device, cm, &[cfg.port], &[], bind)
 }
 
 pub fn build_rx_ports(
@@ -244,11 +231,7 @@ pub(crate) fn desktop_playback_target() -> Option<String> {
 
 /// Колонки или любой другой sink, только не zvucast.
 fn other_playback_sink() -> Option<String> {
-    let out = std::process::Command::new("timeout").args(["2", "pw-dump"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let items: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+    let items = crate::pw::dump_json_timeout(2)?;
     let mut speaker = None;
     let mut any = None;
     for item in items {
@@ -308,14 +291,6 @@ fn metadata_sink_name(text: &str, key: &str) -> Option<String> {
 /// active-ссылки. Пока RTP нет, узел так и остаётся suspended, и часы выхода
 /// не тикают. Сэмплы забирает appsink, наружу их пишет отдельный pw-play,
 /// и только пока они есть.
-pub fn build_rx_pw(
-    cfg: &crate::config::PipelineCfg,
-    cm: &ChannelMap,
-    bind: &mut dyn LocalUdp,
-) -> Result<gst::Pipeline> {
-    build_rx_pw_ports(cfg, cm, &[cfg.port], &[], bind)
-}
-
 pub fn build_rx_pw_ports(
     cfg: &crate::config::PipelineCfg,
     cm: &ChannelMap,
@@ -474,19 +449,6 @@ fn add_rtp_branch(
         .property("max-size-bytes", 0u32)
         .property("max-size-time", 2_000_000_000u64)
         .build()?;
-    if let Some(pad) = jb.static_pad("sink") {
-        crate::rx_tap::watch_rtp(&pad);
-    }
-    if let Some(pad) = jb.static_pad("src") {
-        crate::rx_tap::watch_lost(&pad);
-    }
-    if let Some(pad) = depay.static_pad("src") {
-        crate::rx_tap::watch_pcm(&pad, b'P');
-        crate::rx_tap::watch_gap(&pad);
-    }
-    if let Some(pad) = conceal.static_pad("src") {
-        crate::rx_tap::watch_pcm(&pad, b'C');
-    }
     let chain = [&src, &jb, &depay, &conceal, &conv, &res, &caps, &queue];
     pipe.add_many(chain)?;
     gst::Element::link_many(chain)?;
@@ -732,13 +694,8 @@ fn link_queue_to_mixer(queue: &gst::Element, mixer: &gst::Element, volume: f64) 
     let src = queue.static_pad("src").context("нет src у queue")?;
     src.link(&pad)?;
     let qname = queue.name();
-    if qname == "uqsilence" {
-        crate::rx_tap::watch_pcm(&pad, b'Z');
-    } else if qname.starts_with("uq") {
-        // Сначала сетка, потом журнал: строка S уже с ровной меткой.
-        // P и C остаются как их поставил slave.
+    if qname != "uqsilence" && qname.starts_with("uq") {
         stamp_quantum_grid(&pad);
-        crate::rx_tap::watch_pcm(&pad, b'S');
     }
     set_queue_volume(queue, volume);
     Ok(())
@@ -794,23 +751,7 @@ fn queue_ports(pipeline: &gst::Pipeline) -> Vec<u16> {
     ports
 }
 
-/// Legacy multicast-tx: та же голова + udpsink на mcast-группу
-/// (auto-multicast). В проде не используется (пустой набор = тишина,
-/// см. build_tx_unicast) — оставлен для тестов головы tx (level, pt, mtu).
-pub fn build_tx(cfg: &crate::config::PipelineCfg, device: &str) -> Result<gst::Pipeline> {
-    let (pipe, pay) = make_tx_head(cfg, device)?;
-    let sink = gst::ElementFactory::make("udpsink")
-        .property("host", &cfg.mcast_group)
-        .property("port", cfg.port as i32)
-        .property("auto-multicast", true)
-        .property("ttl", 2i32)
-        .build()?;
-    pipe.add(&sink)?;
-    gst::Element::link_many([&pay, &sink])?;
-    Ok(pipe)
-}
-
-/// Unicast-tx: та же голова, что у build_tx, но rtpL16pay → tee →
+/// Unicast-tx: alsasrc → level → tee →
 /// на каждый endpoint своя ветка queue→udpsink(host, port, qos-dscp).
 /// Пустой набор = в сеть ничего не уходит (не multicast). Вместо udpsink
 /// стоит fakesink: иначе у tee нет ветки, alsasrc не течёт и level
@@ -887,11 +828,7 @@ fn live_appsrc(name: &str) -> Result<gst::Element> {
         .map_err(Into::into)
 }
 
-pub(crate) fn capture_appsrc_name(zone_id: &str) -> String {
-    format!("cap-{}", element_token(zone_id))
-}
-
-fn element_token(zone_id: &str) -> String {
+pub(crate) fn element_token(zone_id: &str) -> String {
     zone_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
@@ -978,72 +915,6 @@ fn monitor_queue(name: String) -> Result<gst::Element> {
         .build()?)
 }
 
-fn remove_monitor_branch(pipe: &gst::Pipeline, mix: &gst::Element, token: &str) -> Result<()> {
-    let mq_name = format!("mq-{token}");
-    if let Some(queue) = pipe.by_name(&mq_name) {
-        if let Some(src) = queue.static_pad("src") {
-            if let Some(peer) = src.peer() {
-                src.unlink(&peer)?;
-                mix.release_request_pad(&peer);
-            }
-        }
-    }
-    for name in [
-        format!("mlsink-{token}"),
-        format!("lev-{token}"),
-        format!("mlq-{token}"),
-        format!("mq-{token}"),
-        format!("vtee-{token}"),
-        format!("mcaps-{token}"),
-        format!("mres-{token}"),
-        format!("mconv-{token}"),
-        format!("mhold-{token}"),
-        format!("cap-{token}"),
-    ] {
-        let Some(el) = pipe.by_name(&name) else { continue };
-        for pad in el.pads() {
-            let Some(peer) = pad.peer() else { continue };
-            if pad.direction() == gst::PadDirection::Src {
-                let _ = pad.unlink(&peer);
-            } else {
-                let _ = peer.unlink(&pad);
-            }
-        }
-        el.set_state(gst::State::Null)?;
-        pipe.remove(&el)?;
-    }
-    Ok(())
-}
-
-/// Снимает ветку монитора из микшера микрофона, если она ещё стоит.
-/// Новую не добавляет: вид играет своим хвостом. Другой набор зон —
-/// ошибка, это уже смена маршрута.
-pub fn reconcile_pw_monitors(pipe: &gst::Pipeline, zones: &[zproto::ZoneEndpoints]) -> Result<()> {
-    let mut have = std::collections::BTreeSet::new();
-    for child in pipe.children() {
-        if let Some(token) = child.name().strip_prefix("zmix-") {
-            have.insert(token.to_string());
-        }
-    }
-    let want: std::collections::BTreeSet<String> = zones.iter().map(|z| element_token(&z.zone_id)).collect();
-    if have != want {
-        anyhow::bail!("набор зон микса не совпал — нужна пересборка");
-    }
-    for zone in zones {
-        let token = element_token(&zone.zone_id);
-        let mix = pipe
-            .by_name(&format!("zmix-{token}"))
-            .with_context(|| format!("нет микшера зоны {token}"))?;
-        if pipe.by_name(&format!("cap-{token}")).is_some() {
-            remove_monitor_branch(pipe, &mix, &token)?;
-            if let Some(lin) = pipe.by_name(&format!("lin-{token}")) {
-                set_queue_volume(&lin, 1.0);
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn feed_appsrc_name(kind: &str, zone_id: &str) -> String {
     format!("feed-{kind}-{}", element_token(zone_id))
 }
@@ -1093,22 +964,8 @@ fn feed_root_names(pipe: &gst::Pipeline) -> Vec<String> {
     names
 }
 
-fn env_ms(name: &str, default_ms: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|raw| raw.trim().parse().ok())
-        .unwrap_or(default_ms)
-}
-
-/// Потолок `fsinkq` в наносекундах. `ZVUCAST_FSINKQ_MS=stock` — умолчания
-/// GStreamer, как до урезания. Пустая переменная — 20 мс.
-fn fsinkq_time_ns() -> Option<u64> {
-    match std::env::var("ZVUCAST_FSINKQ_MS") {
-        Ok(raw) if raw.trim() == "stock" => None,
-        Ok(raw) => Some(raw.trim().parse::<u64>().unwrap_or(20) * 1_000_000),
-        Err(_) => Some(20_000_000),
-    }
-}
+const FEED_HOLD_NS: u64 = 20_000_000;
+const FEED_SINK_QUEUE_NS: u64 = 20_000_000;
 
 fn attach_feed_tail(
     pipe: &gst::Pipeline,
@@ -1126,7 +983,7 @@ fn attach_feed_tail(
         .property("name", format!("fhold-{tag}"))
         .property("max-size-buffers", 0u32)
         .property("max-size-bytes", 0u32)
-        .property("max-size-time", env_ms("ZVUCAST_FHOLD_MS", 20) * 1_000_000)
+        .property("max-size-time", FEED_HOLD_NS)
         .build()?;
     let conv = gst::ElementFactory::make("audioconvert")
         .property("name", format!("fconv-{tag}"))
@@ -1181,9 +1038,6 @@ fn attach_feed_tail(
     pipe.add_many([&pay_conv, &pay_caps, &pay])?;
     tee.link(&pay_conv)?;
     gst::Element::link_many([&pay_conv, &pay_caps, &pay])?;
-    if let Some(pad) = pay.static_pad("src") {
-        crate::tx_tap::watch_rtp(&pad, b'U');
-    }
     attach_named_pay_tail(pipe, &pay, &feed.endpoints, dscp, bind, &tag)?;
     sync_added_tail(pipe, &src)?;
     Ok(())
@@ -1218,17 +1072,12 @@ fn attach_named_pay_tail(
             .with_context(|| format!("udpsink {}:{}", ep.ip, ep.port))?;
         let gio_socket = gio_from_udp(sock)?;
         let queue_name = format!("fsinkq-{tag}-{index}");
-        let queue = match fsinkq_time_ns() {
-            Some(limit) => gst::ElementFactory::make("queue")
-                .property("name", &queue_name)
-                .property("max-size-buffers", 0u32)
-                .property("max-size-bytes", 0u32)
-                .property("max-size-time", limit)
-                .build()?,
-            None => gst::ElementFactory::make("queue")
-                .property("name", &queue_name)
-                .build()?,
-        };
+        let queue = gst::ElementFactory::make("queue")
+            .property("name", &queue_name)
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property("max-size-time", FEED_SINK_QUEUE_NS)
+            .build()?;
         // async=false: живой пайплайн иначе ждёт preroll этого сокета и
         // оставляет appsrc в Paused. Кадры не выходят, level молчит.
         let sink = gst::ElementFactory::make("udpsink")
@@ -1311,9 +1160,8 @@ fn remove_downstream(pipe: &gst::Pipeline, root_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// ALSA-хвост: общий line-in копируется в зоны без своего монитора.
-/// Зона с `source` здесь по-прежнему отдельная ветка — у ALSA монитора нет.
-/// Пустой общий набор — `fakesink`, чтобы `level` продолжал течь.
+/// ALSA-хвост: общий line-in копируется в зоны.
+/// Пустой набор — `fakesink`, чтобы `level` продолжал течь.
 fn attach_zone_tails(
     pipe: &gst::Pipeline,
     from: &gst::Element,
@@ -1324,8 +1172,7 @@ fn attach_zone_tails(
     let tee = gst::ElementFactory::make("tee").property("name", "utee").build()?;
     pipe.add(&tee)?;
     from.link(&tee)?;
-    let shared: Vec<_> = zones.iter().filter(|z| z.source.is_none()).collect();
-    if shared.is_empty() {
+    if zones.is_empty() {
         let queue = gst::ElementFactory::make("queue").build()?;
         let sink = gst::ElementFactory::make("fakesink")
             .property("name", "usilence")
@@ -1336,12 +1183,9 @@ fn attach_zone_tails(
         tee.link(&queue)?;
         queue.link(&sink)?;
     } else {
-        for zone in shared {
+        for zone in zones {
             attach_shared_branch(pipe, &tee, zone, dscp, bind)?;
         }
-    }
-    for zone in zones.iter().filter(|z| z.source.is_some()) {
-        attach_virtual_branch(pipe, zone, dscp, bind)?;
     }
     Ok(())
 }
@@ -1370,61 +1214,6 @@ fn attach_shared_branch(
     tee.link(&queue)?;
     gst::Element::link_many([&queue, &conv, &res, &caps, &pay])?;
     attach_pay_tail(pipe, &pay, &zone.endpoints, dscp, bind)
-}
-
-/// Свой pw-record этой зоны. Level на ветке, чтобы тишина line-in не
-/// затирала RMS играющего выхода.
-fn attach_virtual_branch(
-    pipe: &gst::Pipeline,
-    zone: &zproto::ZoneEndpoints,
-    dscp: u8,
-    bind: &mut dyn LocalUdp,
-) -> Result<()> {
-    let token = element_token(&zone.zone_id);
-    let src = live_appsrc(&capture_appsrc_name(&zone.zone_id))?;
-    let hold = gst::ElementFactory::make("queue")
-        .property_from_str("leaky", "downstream")
-        .property("max-size-buffers", 8u32)
-        .property("max-size-bytes", 0u32)
-        .property("max-size-time", 0u64)
-        .build()?;
-    let conv = gst::ElementFactory::make("audioconvert").build()?;
-    let res = gst::ElementFactory::make("audioresample").property("quality", 4i32).build()?;
-    let caps_rate = gst::ElementFactory::make("capsfilter")
-        .property("caps", gst::Caps::from_str("audio/x-raw,format=F32LE,rate=48000,channels=2")?)
-        .build()?;
-    let tee = gst::ElementFactory::make("tee").property("name", format!("vtee-{token}")).build()?;
-    let chain = [&src, &hold, &conv, &res, &caps_rate, &tee];
-    pipe.add_many(chain)?;
-    gst::Element::link_many(chain)?;
-
-    let queue = gst::ElementFactory::make("queue").build()?;
-    let pay_conv = gst::ElementFactory::make("audioconvert").build()?;
-    let caps = gst::ElementFactory::make("capsfilter")
-        .property(
-            "caps",
-            gst::Caps::from_str("audio/x-raw,format=S16BE,rate=48000,channels=2")?,
-        )
-        .build()?;
-    let pay = gst::ElementFactory::make("rtpL16pay")
-        .property("pt", 96u32)
-        .property("mtu", 1400u32)
-        .build()?;
-    pipe.add_many([&queue, &pay_conv, &caps, &pay])?;
-    tee.link(&queue)?;
-    gst::Element::link_many([&queue, &pay_conv, &caps, &pay])?;
-    attach_pay_tail(pipe, &pay, &zone.endpoints, dscp, bind)?;
-
-    let lq = gst::ElementFactory::make("queue").build()?;
-    let lev = gst::ElementFactory::make("level").property("name", format!("lev-{token}")).build()?;
-    let sink = gst::ElementFactory::make("fakesink")
-        .property("sync", false)
-        .property("async", false)
-        .build()?;
-    pipe.add_many([&lq, &lev, &sink])?;
-    tee.link(&lq)?;
-    gst::Element::link_many([&lq, &lev, &sink])?;
-    Ok(())
 }
 
 fn attach_pay_tail(
@@ -1491,25 +1280,6 @@ fn make_tx_capture(
     Ok((pipe, caps_rate))
 }
 
-fn make_tx_head(
-    cfg: &crate::config::PipelineCfg,
-    device: &str,
-) -> Result<(gst::Pipeline, gst::Element)> {
-    let (pipe, caps_rate) = make_tx_capture(cfg, device)?;
-    let conv = gst::ElementFactory::make("audioconvert").build()?;
-    let res = gst::ElementFactory::make("audioresample").property("quality", 4i32).build()?;
-    let caps_be = gst::ElementFactory::make("capsfilter")
-        .property("caps", gst::Caps::from_str("audio/x-raw,format=S16BE,rate=48000,channels=2")?)
-        .build()?;
-    let pay = gst::ElementFactory::make("rtpL16pay")
-        .property("pt", 96u32)
-        .property("mtu", 1400u32)
-        .build()?;
-    pipe.add_many([&conv, &res, &caps_be, &pay])?;
-    gst::Element::link_many([&caps_rate, &conv, &res, &caps_be, &pay])?;
-    Ok((pipe, pay))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,7 +1291,7 @@ mod tests {
     fn rtp_branch_conceals_after_depay() {
         gstreamer::init().unwrap();
         let port = cfg().port;
-        let pipe = build_rx(&cfg(), "null", &ChannelMap::default(), &mut LoopbackUdp).unwrap();
+        let pipe = build_rx_ports(&cfg(), "null", &ChannelMap::default(), &[port], &[], &mut LoopbackUdp).unwrap();
         let depay = pipe.by_name(&format!("depay{port}")).expect("depay");
         let peer = depay.static_pad("src").unwrap().peer().unwrap();
         assert_eq!(peer.parent_element().unwrap().name().as_str(), format!("conceal{port}"));
@@ -1532,7 +1302,8 @@ mod tests {
     #[test]
     fn rx_has_required_elements() {
         gstreamer::init().unwrap();
-        let p = build_rx(&cfg(), "plughw:CARD=Codec", &ChannelMap::default(), &mut LoopbackUdp).unwrap();
+        let port = cfg().port;
+        let p = build_rx_ports(&cfg(), "plughw:CARD=Codec", &ChannelMap::default(), &[port], &[], &mut LoopbackUdp).unwrap();
         for factory in ["udpsrc", "rtpjitterbuffer", "rtpL16depay", "audioconvert",
                         "audioresample", "level", "alsasink"] {
             assert!(p.children().iter().any(|e| e.factory().unwrap().name() == factory),
@@ -1650,7 +1421,8 @@ mod tests {
     #[test]
     fn rx_pw_does_not_open_pipewiresink() {
         gst::init().unwrap();
-        let pipe = build_rx_pw(&crate::config::PipelineCfg::default_rx(), &ChannelMap::default(), &mut LoopbackUdp).unwrap();
+        let c = cfg();
+        let pipe = build_rx_pw_ports(&c, &ChannelMap::default(), &[c.port], &[], &mut LoopbackUdp).unwrap();
         let sink = pipe.by_name("asink").expect("sink name=asink");
         // pipewiresink в PAUSED деактивирует поток, но ссылки на колонки
         // остаются active. Такой узел останавливает часы выхода.
@@ -1667,7 +1439,8 @@ mod tests {
     #[test]
     fn rx_pw_keeps_only_two_buffers_before_playback() {
         gst::init().unwrap();
-        let pipe = build_rx_pw(&crate::config::PipelineCfg::default_rx(), &ChannelMap::default(), &mut LoopbackUdp).unwrap();
+        let c = cfg();
+        let pipe = build_rx_pw_ports(&c, &ChannelMap::default(), &[c.port], &[], &mut LoopbackUdp).unwrap();
         let sink = pipe.by_name("asink").expect("sink name=asink");
         assert_eq!(sink.property::<u32>("max-buffers"), 2);
     }
@@ -1675,7 +1448,8 @@ mod tests {
     #[test]
     fn rx_pw_mixes_in_five_millisecond_blocks() {
         gst::init().unwrap();
-        let pipe = build_rx_pw(&crate::config::PipelineCfg::default_rx(), &ChannelMap::default(), &mut LoopbackUdp).unwrap();
+        let c = cfg();
+        let pipe = build_rx_pw_ports(&c, &ChannelMap::default(), &[c.port], &[], &mut LoopbackUdp).unwrap();
         let mix = pipe.by_name("mix").expect("mixer name=mix");
         assert_eq!(mix.property::<u64>("output-buffer-duration"), 5_000_000);
     }
@@ -1688,7 +1462,7 @@ mod tests {
         gst::init().unwrap();
         let mut cfg = cfg();
         cfg.port = 17642;
-        let pipe = build_rx_pw(&cfg, &ChannelMap::default(), &mut LoopbackUdp).unwrap();
+        let pipe = build_rx_pw_ports(&cfg, &ChannelMap::default(), &[cfg.port], &[], &mut LoopbackUdp).unwrap();
         let appsink = pipe
             .by_name("asink")
             .unwrap()
@@ -1830,7 +1604,7 @@ mod tests {
     fn tx_head_has_level() {
         gstreamer::init().unwrap();
         let c = crate::config::PipelineCfg::default_tx();
-        let p = build_tx(&c, "plughw:CARD=CODEC").unwrap();
+        let p = build_tx_unicast(&c, "plughw:CARD=CODEC", &[], 0, &mut LoopbackUdp).unwrap();
         assert!(p.by_name("lev").is_some(), "level name=lev есть в tx-голове (rms для телеметрии tx)");
     }
 
@@ -1838,7 +1612,11 @@ mod tests {
     fn tx_caps_are_l16_compatible() {
         gstreamer::init().unwrap();
         let c = crate::config::PipelineCfg::default_tx();
-        let p = build_tx(&c, "plughw:CARD=CODEC").unwrap();
+        let zones = vec![zproto::ZoneEndpoints {
+            zone_id: "z".into(),
+            endpoints: vec![],
+        }];
+        let p = build_tx_unicast(&c, "plughw:CARD=CODEC", &zones, 0, &mut LoopbackUdp).unwrap();
         let children = p.children();
         let pay = children.iter().find(|e| e.factory().unwrap().name() == "rtpL16pay").unwrap();
         assert_eq!(pay.property::<u32>("pt"), 96);
@@ -1855,7 +1633,6 @@ mod tests {
                 zproto::Endpoint { ip: "192.0.2.36".into(), port: 5004 },
                 zproto::Endpoint { ip: "192.0.2.99".into(), port: 5004 },
             ],
-            source: None,
         }];
         let mut bind = LoopbackUdp;
         let p = build_tx_unicast(&cfg, "plughw:CARD=CODEC", &eps, 24, &mut bind).unwrap();
@@ -1894,12 +1671,10 @@ mod tests {
             zproto::ZoneEndpoints {
                 zone_id: "зал".into(),
                 endpoints: vec![zproto::Endpoint { ip: "192.0.2.36".into(), port: 5004 }],
-                source: None,
             },
             zproto::ZoneEndpoints {
                 zone_id: "спальня".into(),
                 endpoints: vec![],
-                source: None,
             },
         ];
         let p = build_tx_unicast(&cfg, "plughw:CARD=CODEC", &zones, 40, &mut LoopbackUdp).unwrap();
@@ -1975,17 +1750,15 @@ mod tests {
             zproto::ZoneEndpoints {
                 zone_id: "hall".into(),
                 endpoints: vec![zproto::Endpoint { ip: "192.0.2.36".into(), port: 5004 }],
-                source: Some("zvucast-hall-monitor".into()),
             },
             zproto::ZoneEndpoints {
                 zone_id: "bed".into(),
                 endpoints: vec![zproto::Endpoint { ip: "192.0.2.99".into(), port: 5004 }],
-                source: None,
             },
         ];
         let split = build_tx_unicast_pw(&cfg, &zones, 0, None, &mut LoopbackUdp).unwrap();
-        assert!(split.by_name("cap-hall").is_none(), "монитор не подмешивается в микрофон");
-        assert!(split.by_name("cap-bed").is_none(), "line-in остаётся на общей голове");
+        assert!(split.by_name("cap-hall").is_none());
+        assert!(split.by_name("cap-bed").is_none());
         assert!(split.by_name("lev-hall").is_none());
         let hall_mix = split.by_name("zmix-hall").expect("микшер зоны");
         assert_eq!(
@@ -1999,59 +1772,6 @@ mod tests {
         );
     }
 
-    /// Монитор не входит в RTP микрофона. `source: None` не создаёт
-    /// `cap-{token}` / `lev-{token}`. Заданный source тоже не подмешивается:
-    /// у вида свой хвост, не ветка `zmix`.
-    #[test]
-    fn monitor_is_not_in_the_microphone_tail() {
-        gstreamer::init().unwrap();
-        let cfg = crate::config::PipelineCfg::default_tx();
-        let line = vec![zproto::ZoneEndpoints {
-            zone_id: "hall".into(),
-            endpoints: vec![zproto::Endpoint {
-                ip: "192.0.2.36".into(),
-                port: 5004,
-            }],
-            source: None,
-        }];
-        let pipe = build_tx_unicast_pw(&cfg, &line, 0, Some("line"), &mut LoopbackUdp).unwrap();
-        assert!(pipe.by_name("cap-hall").is_none(), "source: None не создаёт cap-hall");
-        assert!(pipe.by_name("lev-hall").is_none(), "source: None не создаёт lev-hall");
-        assert!(pipe.by_name("lev").is_some(), "lev головы захвата на месте");
-        assert_eq!(pipe.by_name("zmix-hall").unwrap().sink_pads().len(), 1);
-        let head = pipe
-            .by_name("cap")
-            .unwrap()
-            .static_pad("src")
-            .unwrap()
-            .peer()
-            .unwrap()
-            .parent_element()
-            .unwrap();
-        assert_eq!(head.property::<u32>("max-size-buffers"), 8, "голова line-in на восьми буферах");
-
-        let sourced = vec![zproto::ZoneEndpoints {
-            zone_id: "hall".into(),
-            endpoints: vec![zproto::Endpoint {
-                ip: "192.0.2.36".into(),
-                port: 5004,
-            }],
-            source: Some("zvucast-hall-monitor".into()),
-        }];
-        let mixed = build_tx_unicast_pw(&cfg, &sourced, 0, Some("line"), &mut LoopbackUdp).unwrap();
-        assert!(
-            mixed.by_name("cap-hall").is_none(),
-            "монитор не в хвосте микрофона"
-        );
-        assert!(mixed.by_name("lev-hall").is_none(), "lev монитора не в хвосте микрофона");
-        assert_eq!(
-            mixed.by_name("zmix-hall").unwrap().sink_pads().len(),
-            1,
-            "в микшер зоны входит только line-in"
-        );
-    }
-
-    /// Микрофон и Spotify одной зоны — разные `level`. Голова захвата в хвост вида не входит.
     #[test]
     fn microphone_and_spotify_feed_use_different_levels() {
         gstreamer::init().unwrap();
@@ -2062,7 +1782,6 @@ mod tests {
                 ip: "192.0.2.36".into(),
                 port: 5004,
             }],
-            source: None,
         }];
         let pipe = build_tx_unicast_pw(&cfg, &zones, 0, Some("mic"), &mut LoopbackUdp).unwrap();
         let feeds = vec![zproto::FeedSend {
@@ -2101,35 +1820,6 @@ mod tests {
         assert!(pipe.by_name("lev-feed-spotify-hall").is_none());
         assert!(pipe.by_name("lev").is_some(), "голова захвата остаётся");
         assert!(pipe.by_name("pay-hall").is_some(), "пейлоадер микрофона остаётся");
-    }
-
-    /// Живой пейлоадер микрофона не получает ветку монитора, даже если source задан.
-    #[test]
-    fn monitor_does_not_join_the_microphone_payloader() {
-        gstreamer::init().unwrap();
-        let cfg = crate::config::PipelineCfg::default_tx();
-        let mut zone = zproto::ZoneEndpoints {
-            zone_id: "hall".into(),
-            endpoints: vec![zproto::Endpoint { ip: "192.0.2.36".into(), port: 5004 }],
-            source: None,
-        };
-        let pipe = build_tx_unicast_pw(&cfg, &[zone.clone()], 0, Some("mic"), &mut LoopbackUdp).unwrap();
-        let pay = pipe.by_name("pay-hall").expect("пейлоадер зоны");
-        let pay_ptr = pay.as_ptr();
-        assert_eq!(pipe.by_name("zmix-hall").unwrap().sink_pads().len(), 1);
-
-        zone.source = Some("zvucast-hall-monitor".into());
-        reconcile_pw_monitors(&pipe, &[zone.clone()]).unwrap();
-        assert_eq!(pipe.by_name("pay-hall").unwrap().as_ptr(), pay_ptr, "RTP-пейлоадер тот же");
-        assert!(pipe.by_name("cap-hall").is_none(), "монитор не в хвосте микрофона");
-        assert!(pipe.by_name("lev-hall").is_none());
-        assert_eq!(pipe.by_name("zmix-hall").unwrap().sink_pads().len(), 1);
-
-        zone.source = None;
-        reconcile_pw_monitors(&pipe, &[zone]).unwrap();
-        assert_eq!(pipe.by_name("pay-hall").unwrap().as_ptr(), pay_ptr);
-        assert!(pipe.by_name("cap-hall").is_none());
-        assert_eq!(pipe.by_name("zmix-hall").unwrap().sink_pads().len(), 1);
     }
 
     #[test]

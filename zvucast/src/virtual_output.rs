@@ -16,9 +16,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use zproto::{CaptureChan, VirtualZone};
 
-use crate::inputs::{is_virtual_device_key, is_virtual_sink_name, VIRTUAL_DEVICE_KEY};
+use crate::inputs::{is_virtual_device_key, is_virtual_sink_name};
+use crate::pw;
 
-const LEGACY_LOOPBACK: &str = "zvucast-cable";
 const NULL_SINK_FACTORY: &str = "support.null-audio-sink";
 
 pub fn sink_name(zone_id: &str) -> String {
@@ -29,10 +29,6 @@ pub fn sink_name(zone_id: &str) -> String {
 /// поэтому захват открывает [`feed_capture_target`], а не эту строку.
 pub fn monitor_name(zone_id: &str) -> String {
     format!("zvucast-{zone_id}-monitor")
-}
-
-fn process_name(zone_id: &str) -> String {
-    format!("zvucast-zone-{zone_id}")
 }
 
 /// Квант своего синка, кадры. 240 @ 48 кГц = 5 мс, один кадр провода.
@@ -207,15 +203,6 @@ fn find_node(dump: &str, name: &str, class: &str) -> Option<serde_json::Value> {
     })
 }
 
-/// Старый linger null-sink с именем `zvucast`. Его надо снести, иначе имя занято.
-fn null_sink_id(dump: &str) -> Option<u32> {
-    let item = find_node(dump, VIRTUAL_DEVICE_KEY, "Audio/Sink")?;
-    if prop_str(&item, "factory.name") != Some(NULL_SINK_FACTORY) {
-        return None;
-    }
-    item.get("id")?.as_u64().map(|id| id as u32)
-}
-
 fn prop_force_quantum(item: &serde_json::Value) -> Option<u64> {
     let value = item.pointer("/info/props/node.force-quantum")?;
     if let Some(n) = value.as_u64() {
@@ -292,39 +279,11 @@ pub fn advertise(hardware: &[CaptureChan], enabled_channels: Option<&[CaptureCha
     out
 }
 
-fn socket_ready() -> Result<()> {
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
-    let sock = std::path::PathBuf::from(dir).join("pipewire-0");
-    if sock.exists() {
-        Ok(())
-    } else {
-        anyhow::bail!("pipewire ещё не слушает {}", sock.display());
-    }
-}
-
-fn pw(args: &[&str]) -> Result<String> {
-    let out = Command::new("pw-cli").args(args).output().context("pw-cli не запустился")?;
-    if !out.status.success() {
-        anyhow::bail!("pw-cli {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-pub fn dump_text() -> Result<String> {
-    let out = Command::new("pw-dump").output().context("pw-dump не запустился")?;
-    if !out.status.success() {
-        anyhow::bail!("pw-dump: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 impl Cables {
     /// Поднять по кабелю на зону и вернуть их каналы. Лишние процессы гасятся.
     pub fn sync(&mut self, zones: &[VirtualZone]) -> Result<Vec<CaptureChan>> {
-        socket_ready()?;
-        self.remove_null_sink()?;
-        self.stop_legacy();
-        let dumped = dump_text().unwrap_or_default();
+        pw::socket_ready()?;
+        let dumped = pw::dump_text().unwrap_or_default();
         let keep: Vec<bool> = self
             .running
             .iter_mut()
@@ -352,26 +311,11 @@ impl Cables {
         for slot in self.running.drain(..) {
             stop_slot(slot);
         }
-        self.stop_legacy();
-    }
-
-    fn remove_null_sink(&self) -> Result<()> {
-        let dumped = dump_text()?;
-        if let Some(id) = null_sink_id(&dumped) {
-            let id = id.to_string();
-            pw(&["destroy", &id])?;
-        }
-        Ok(())
-    }
-
-    fn stop_legacy(&self) {
-        let _ = Command::new("pkill").args(["-f", &format!("pw-loopback --name {LEGACY_LOOPBACK}")]).status();
     }
 
     fn spawn(&mut self, zone: &VirtualZone) -> Result<()> {
         let label = applet_label(&zone.name);
         let sink = sink_name(&zone.zone_id);
-        release_loopback(&process_name(&zone.zone_id));
         let held = spawn_null_sink(&null_sink_props(&sink, &label, true))?;
         let mut slot = Running {
             zone_id: zone.zone_id.clone(),
@@ -398,18 +342,12 @@ fn child_alive(held: &mut HeldSink) -> bool {
     matches!(held.try_wait(), Ok(None))
 }
 
-fn release_loopback(process: &str) {
-    let _ = Command::new("pkill")
-        .args(["-f", &format!("pw-loopback --name {process}")])
-        .status();
-}
-
 fn wait_ready(slot: &mut Running, sink: &str) -> Result<()> {
     for _ in 0..40 {
         if !child_alive(&mut slot.held) {
             anyhow::bail!("синк завершился, не создав узел");
         }
-        if dump_text().ok().is_some_and(|dumped| cable_ready(&dumped, sink)) {
+        if pw::dump_text().ok().is_some_and(|dumped| cable_ready(&dumped, sink)) {
             return Ok(());
         }
         sleep(Duration::from_millis(50));
@@ -428,13 +366,12 @@ fn stop_slot_in_place(slot: &mut Running) {
         let _ = slot.held.child.kill();
         let _ = slot.held.child.wait();
     }
-    release_loopback(&process_name(&slot.zone_id));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inputs::virtual_capture_channels;
+    use crate::inputs::VIRTUAL_DEVICE_KEY;
 
     #[test]
     fn sink_forces_its_own_quantum_and_does_not_lock_the_graph() {
@@ -493,7 +430,6 @@ mod tests {
             {"id": 43, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "zvucast-hall", "media.class": "Audio/Sink", "factory.name": "support.null-audio-sink", "node.force-quantum": 240}}},
             {"id": 45, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "zvucast-bed", "media.class": "Audio/Sink", "factory.name": "support.null-audio-sink", "node.force-quantum": "240"}}}
         ]"#;
-        assert_eq!(null_sink_id(dump), Some(42));
         assert!(!cable_ready(dump, "zvucast"));
         assert!(cable_ready(dump, "zvucast-hall"));
         assert!(cable_ready(dump, "zvucast-bed"));
@@ -527,7 +463,12 @@ mod tests {
             index: 0,
         }];
         let mut hardware = hw.clone();
-        hardware.extend(virtual_capture_channels());
+        hardware.extend((0..2u16).map(|index| CaptureChan {
+            id: format!("{VIRTUAL_DEVICE_KEY}:{index}"),
+            device_key: VIRTUAL_DEVICE_KEY.into(),
+            device_name: "Zvucast".into(),
+            index,
+        }));
         hardware.extend(zone_channels("hall", "Зал"));
         let off = advertise(&hardware, None);
         assert_eq!(off, hw);

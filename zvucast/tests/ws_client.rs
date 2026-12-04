@@ -77,6 +77,34 @@ fn lo_link() -> watch::Receiver<Option<zvucast::uplink::ActiveLink>> {
     .1
 }
 
+fn client_params(
+    url: String,
+    telem: watch::Receiver<Telemetry>,
+    ptp_offset: watch::Receiver<i64>,
+    cmds: mpsc::Sender<CtlMsg>,
+    events: mpsc::Receiver<AgentMsg>,
+    setup: watch::Receiver<SetupSnapshot>,
+) -> zvucast::ws_client::WsClientParams {
+    zvucast::ws_client::WsClientParams {
+        cfg: cfg_for(url),
+        discovery: test_discovery(),
+        node_id: "node-test-1".into(),
+        version: "0.1.0-test".into(),
+        roles: vec![Role::Rx],
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        supports_virtual_output: false,
+        telem,
+        ptp_offset,
+        ws_connected: Arc::new(AtomicBool::new(false)),
+        cmds,
+        events,
+        uplink: lo_link(),
+        setup,
+        pending_finished: None,
+    }
+}
+
 /// Сервер-скрипт: на первом соединении ждёт Hello и Telemetry, шлёт CtlMsg::Start
 /// и рвёт соединение; на втором просто ретранслирует всё полученное в `tx`.
 async fn server_task(listener: TcpListener, tx: mpsc::Sender<serde_json::Value>) {
@@ -118,26 +146,16 @@ async fn hello_telemetry_command_reconnect() {
     let (cmds_tx, mut cmds_rx) = mpsc::channel::<CtlMsg>(16);
     let (_events_tx, events_rx) = mpsc::channel::<AgentMsg>(16);
 
-    let client = tokio::spawn(zvucast::ws_client::run(
-        cfg_for(url),
-        test_discovery(),
-        "node-test-1",
-        "0.1.0-test".into(),
-        vec![Role::Rx],
-        Vec::new(),
-        Vec::new(),
-        false,
+    let client = tokio::spawn(zvucast::ws_client::run(client_params(
+        url,
         telem_rx,
         ptp_rx,
-        Arc::new(AtomicBool::new(false)),
         cmds_tx,
         events_rx,
-        lo_link(),
         ready_setup_rx(),
-        None,
-    ));
+    )));
 
-    // 1. после подключения сервер получает Hello с name/roles/version/устройствами
+    // 1. после подключения сервер получает Hello с name/roles/version
     let hello = tokio::time::timeout(STEP_TIMEOUT, rx.recv())
         .await
         .unwrap()
@@ -147,8 +165,6 @@ async fn hello_telemetry_command_reconnect() {
     assert_eq!(hello["name"], "test-agent");
     assert_eq!(hello["roles"], serde_json::json!(["rx"]));
     assert_eq!(hello["version"], "0.1.0-test");
-    assert!(hello["playback_device"].is_null(), "цель ещё не задана командой");
-    assert!(hello["capture_device"].is_null(), "цель ещё не задана командой");
     assert_eq!(hello["link"], "wired");
 
     // 2. телеметрия со state=stopped в rx-половине приходит в течение 3 с
@@ -213,24 +229,14 @@ async fn event_forwarded_to_server() {
     let (cmds_tx, _cmds_rx) = mpsc::channel::<CtlMsg>(16);
     let (events_tx, events_rx) = mpsc::channel::<AgentMsg>(16);
 
-    let client = tokio::spawn(zvucast::ws_client::run(
-        cfg_for(url),
-        test_discovery(),
-        "node-test-1",
-        "0.1.0-test".into(),
-        vec![Role::Rx],
-        Vec::new(),
-        Vec::new(),
-        false,
+    let client = tokio::spawn(zvucast::ws_client::run(client_params(
+        url,
         telem_rx,
         ptp_rx,
-        Arc::new(AtomicBool::new(false)),
         cmds_tx,
         events_rx,
-        lo_link(),
         ready_setup_rx(),
-        None,
-    ));
+    )));
 
     // первым всегда идёт Hello — значит, соединение установлено
     let hello = tokio::time::timeout(STEP_TIMEOUT, rx.recv())
@@ -280,24 +286,14 @@ async fn fatal_exit_when_events_channel_closes() {
     let (cmds_tx, _cmds_rx) = mpsc::channel::<CtlMsg>(16);
     let (events_tx, events_rx) = mpsc::channel::<AgentMsg>(16);
 
-    let client = tokio::spawn(zvucast::ws_client::run(
-        cfg_for(url),
-        test_discovery(),
-        "node-test-1",
-        "0.1.0-test".into(),
-        vec![Role::Rx],
-        Vec::new(),
-        Vec::new(),
-        false,
+    let client = tokio::spawn(zvucast::ws_client::run(client_params(
+        url,
         telem_rx,
         ptp_rx,
-        Arc::new(AtomicBool::new(false)),
         cmds_tx,
         events_rx,
-        lo_link(),
         ready_setup_rx(),
-        None,
-    ));
+    )));
 
     connected_rx.await.unwrap(); // соединение установлено, Hello ушёл
     drop(events_tx); // «gst-домен умер»
@@ -336,24 +332,14 @@ async fn fatal_exit_when_cmds_channel_closes() {
     drop(cmds_rx); // потребитель команд исчез до старта клиента
     let (_events_tx, events_rx) = mpsc::channel::<AgentMsg>(16);
 
-    let client = tokio::spawn(zvucast::ws_client::run(
-        cfg_for(url),
-        test_discovery(),
-        "node-test-1",
-        "0.1.0-test".into(),
-        vec![Role::Rx],
-        Vec::new(),
-        Vec::new(),
-        false,
+    let client = tokio::spawn(zvucast::ws_client::run(client_params(
+        url,
         telem_rx,
         ptp_rx,
-        Arc::new(AtomicBool::new(false)),
         cmds_tx,
         events_rx,
-        lo_link(),
         ready_setup_rx(),
-        None,
-    ));
+    )));
 
     connected_rx.await.unwrap();
 
@@ -400,24 +386,14 @@ async fn controller_moved_switches_reconnect_target() {
     let (cmds_tx, mut cmds_rx) = mpsc::channel::<CtlMsg>(16);
     let (_events_tx, events_rx) = mpsc::channel::<AgentMsg>(16);
 
-    let client = tokio::spawn(zvucast::ws_client::run(
-        cfg_for(url1),
-        test_discovery(),
-        "node-test-1",
-        "0.1.0-test".into(),
-        vec![Role::Rx],
-        Vec::new(),
-        Vec::new(),
-        false,
+    let client = tokio::spawn(zvucast::ws_client::run(client_params(
+        url1,
         telem_rx,
         ptp_rx,
-        Arc::new(AtomicBool::new(false)),
         cmds_tx,
         events_rx,
-        lo_link(),
         ready_setup_rx(),
-        None,
-    ));
+    )));
 
     // второй Hello пришёл на сервер 2 — реконнект ушёл на новый адрес
     let hello2 = tokio::time::timeout(STEP_TIMEOUT, rx.recv())
@@ -459,24 +435,14 @@ async fn second_snapshot_is_a_setup_message() {
     let (_events_tx, events_rx) = mpsc::channel::<AgentMsg>(16);
     let (setup_tx, setup_rx) = watch::channel(ready_empty_setup());
 
-    let client = tokio::spawn(zvucast::ws_client::run(
-        cfg_for(url),
-        test_discovery(),
-        "node-test-1",
-        "0.1.0-test".into(),
-        vec![Role::Rx],
-        Vec::new(),
-        Vec::new(),
-        false,
+    let client = tokio::spawn(zvucast::ws_client::run(client_params(
+        url,
         telem_rx,
         ptp_rx,
-        Arc::new(AtomicBool::new(false)),
         cmds_tx,
         events_rx,
-        lo_link(),
         setup_rx,
-        None,
-    ));
+    )));
 
     let hello = tokio::time::timeout(STEP_TIMEOUT, rx.recv())
         .await

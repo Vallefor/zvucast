@@ -21,24 +21,12 @@ pub fn is_virtual_device_key(key: &str) -> bool {
 
 /// Sink, в который нельзя отправлять локальное воспроизведение.
 pub fn is_virtual_sink_name(name: &str) -> bool {
-    name == VIRTUAL_DEVICE_KEY || name.starts_with("zvucast-")
+    is_virtual_device_key(name)
 }
 
 /// Кабельный sink зоны: `zvucast-…`, не общий `zvucast` и не монитор `*-monitor`.
 pub fn is_zone_sink_key(key: &str) -> bool {
     key.starts_with("zvucast-") && !key.ends_with("-monitor")
-}
-
-/// Два канала виртуального выхода. Имена по умолчанию ставит merge_inputs.
-pub fn virtual_capture_channels() -> Vec<CaptureChan> {
-    (0..2u16)
-        .map(|index| CaptureChan {
-            id: format!("{VIRTUAL_DEVICE_KEY}:{index}"),
-            device_key: VIRTUAL_DEVICE_KEY.into(),
-            device_name: "Zvucast".into(),
-            index,
-        })
-        .collect()
 }
 
 /// Имя источника, которое уже можно открыть.
@@ -83,11 +71,6 @@ pub fn playback_targets(views: &[InputView]) -> Vec<String> {
     keys
 }
 
-/// Первый ключ из [`playback_targets`].
-pub fn playback_target(views: &[InputView]) -> Option<String> {
-    playback_targets(views).into_iter().next()
-}
-
 /// Куда играть выбранные выходы. `Fallback` — запасной sink.
 /// Пустой `Nodes` — выбранное не совпало с живыми узлами, запасной не подставлять.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,32 +96,6 @@ pub fn playback_route(selected: &[String], live: Option<&BTreeSet<String>>) -> P
         }
     }
     PlaybackRoute::Nodes(nodes)
-}
-
-/// Зона кабеля `zvucast-{id}`, у которого все каналы index <= 1 выключены.
-/// Кабеля в списке нет — зону не глушим.
-pub fn muted_zone_ids(views: &[InputView]) -> BTreeSet<String> {
-    let mut keys: Vec<&str> = views
-        .iter()
-        .map(|v| v.device_key.as_str())
-        .filter(|key| is_zone_sink_key(key))
-        .collect();
-    keys.sort();
-    keys.dedup();
-    let mut muted = BTreeSet::new();
-    for key in keys {
-        let stereo: Vec<&InputView> = views
-            .iter()
-            .filter(|v| v.device_key == key && v.index <= 1)
-            .collect();
-        if stereo.is_empty() || stereo.iter().any(|v| v.enabled) {
-            continue;
-        }
-        if let Some(id) = key.strip_prefix("zvucast-").filter(|id| !id.is_empty()) {
-            muted.insert(id.to_string());
-        }
-    }
-    muted
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,11 +141,8 @@ fn hidden_from_settings(v: &InputView) -> bool {
         || v.device_name.starts_with("Zvucast:")
 }
 
-/// Новый канал включён. Уже сохранённые имя и галочка не затираются.
-/// Каналов, которых агент больше не видит, в списке нет.
-/// Слот стерео берётся из включённых каналов, не из устройства в конфиге.
-pub fn merge_inputs(discovered: &[CaptureChan], prefs: &[InputPref]) -> Vec<InputView> {
-    let mut views: Vec<InputView> = discovered
+fn build_views(discovered: &[CaptureChan], prefs: &[InputPref]) -> Vec<InputView> {
+    discovered
         .iter()
         .map(|ch| {
             let pref = prefs.iter().find(|p| p.id == ch.id);
@@ -207,7 +161,14 @@ pub fn merge_inputs(discovered: &[CaptureChan], prefs: &[InputPref]) -> Vec<Inpu
                 stream: None,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Новый канал включён. Уже сохранённые имя и галочка не затираются.
+/// Каналов, которых агент больше не видит, в списке нет.
+/// Слот стерео берётся из включённых каналов, не из устройства в конфиге.
+pub fn merge_inputs(discovered: &[CaptureChan], prefs: &[InputPref]) -> Vec<InputView> {
+    let mut views = build_views(discovered, prefs);
     assign_stream(&mut views);
     views
 }
@@ -215,33 +176,13 @@ pub fn merge_inputs(discovered: &[CaptureChan], prefs: &[InputPref]) -> Vec<Inpu
 /// Сборка как у [`merge_inputs`], но стерео размечается на каждом включённом
 /// выходе, а не на одном слоте захвата.
 pub fn merge_outputs(discovered: &[CaptureChan], prefs: &[InputPref]) -> Vec<InputView> {
-    let mut views: Vec<InputView> = discovered
-        .iter()
-        .map(|ch| {
-            let pref = prefs.iter().find(|p| p.id == ch.id);
-            let name = pref
-                .map(|p| p.name.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| default_chan_name(ch.index));
-            InputView {
-                id: ch.id.clone(),
-                device_key: ch.device_key.clone(),
-                device_name: ch.device_name.clone(),
-                index: ch.index,
-                name,
-                enabled: pref.map(|p| p.enabled).unwrap_or(true),
-                stream: None,
-            }
-        })
-        .collect();
+    let mut views = build_views(discovered, prefs);
     assign_playback_streams(&mut views);
     views
 }
 
-/// Первое по алфавиту невиртуальное устройство с включённым каналом
-/// index <= 1. Такого нет и `allow_virtual` — первое виртуальное.
-fn stereo_slot_key(views: &[InputView], allow_virtual: bool) -> Option<String> {
+/// Первое по алфавиту невиртуальное устройство с включённым каналом index <= 1.
+fn stereo_slot_key(views: &[InputView]) -> Option<String> {
     let mut hardware: Vec<&str> = views
         .iter()
         .filter(|ch| ch.enabled && ch.index <= 1 && !is_virtual_device_key(&ch.device_key))
@@ -249,20 +190,7 @@ fn stereo_slot_key(views: &[InputView], allow_virtual: bool) -> Option<String> {
         .collect();
     hardware.sort();
     hardware.dedup();
-    if let Some(key) = hardware.first() {
-        return Some((*key).to_string());
-    }
-    if !allow_virtual {
-        return None;
-    }
-    let mut virtual_keys: Vec<&str> = views
-        .iter()
-        .filter(|ch| ch.enabled && ch.index <= 1 && is_virtual_device_key(&ch.device_key))
-        .map(|ch| ch.device_key.as_str())
-        .collect();
-    virtual_keys.sort();
-    virtual_keys.dedup();
-    virtual_keys.first().map(|key| (*key).to_string())
+    hardware.first().map(|key| (*key).to_string())
 }
 
 /// Канал 0 включённого слота захвата → `l`, канал 1 → `r`.
@@ -270,7 +198,7 @@ fn stereo_slot_key(views: &[InputView], allow_virtual: bool) -> Option<String> {
 /// Виртуальный кабель слотом не становится: его звук играет только
 /// виртуальная колонка зоны, не line-in узла.
 fn assign_stream(views: &mut [InputView]) {
-    let Some(key) = stereo_slot_key(views, false) else {
+    let Some(key) = stereo_slot_key(views) else {
         return;
     };
     for ch in views.iter_mut() {
@@ -332,27 +260,25 @@ pub fn mask_disabled_outputs(map: zproto::ChannelMap, views: &[InputView]) -> zp
     }
 }
 
-fn fallback_pair(device: Option<&str>, fallback_key: &str, fallback_name: &str) -> Vec<CaptureChan> {
-    let key = device.unwrap_or(fallback_key).to_string();
-    let name = device.unwrap_or(fallback_name).to_string();
+fn fallback_pair(key: &str, name: &str) -> Vec<CaptureChan> {
     (0..2)
         .map(|index| CaptureChan {
             id: format!("{key}:{index}"),
-            device_key: key.clone(),
-            device_name: name.clone(),
+            device_key: key.to_string(),
+            device_name: name.to_string(),
             index,
         })
         .collect()
 }
 
-/// Если монитор устройств пуст, у tx всё равно два канала настроенного входа.
-pub fn fallback_inputs(capture_device: Option<&str>) -> Vec<CaptureChan> {
-    fallback_pair(capture_device, "capture", "Захват")
+/// Если монитор устройств пуст, у tx всё равно два канала входа по умолчанию.
+pub fn fallback_inputs() -> Vec<CaptureChan> {
+    fallback_pair("capture", "Захват")
 }
 
-/// То же для выхода: два канала настроенного устройства воспроизведения.
-pub fn fallback_outputs(playback_device: Option<&str>) -> Vec<CaptureChan> {
-    fallback_pair(playback_device, "playback", "Воспроизведение")
+/// То же для выхода: два канала устройства воспроизведения по умолчанию.
+pub fn fallback_outputs() -> Vec<CaptureChan> {
+    fallback_pair("playback", "Воспроизведение")
 }
 
 /// Устройства захвата через gst DeviceMonitor. Пустой список — вызывающий
@@ -435,11 +361,7 @@ pub fn resolve_playback_key(key: &str, device_name: &str, sinks: &[SinkNode]) ->
 }
 
 pub fn live_sink_nodes() -> Option<Vec<SinkNode>> {
-    let out = std::process::Command::new("timeout").args(["2", "pw-dump"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
+    let text = crate::pw::dump_text().ok()?;
     if serde_json::from_str::<Vec<serde_json::Value>>(&text).is_err() {
         return None;
     }
@@ -584,15 +506,19 @@ mod tests {
         assert_eq!(views[0].id, "card:0");
     }
 
+    fn legacy_virtual_channels() -> Vec<CaptureChan> {
+        (0..2u16)
+            .map(|index| CaptureChan {
+                id: format!("{VIRTUAL_DEVICE_KEY}:{index}"),
+                device_key: VIRTUAL_DEVICE_KEY.into(),
+                device_name: "Zvucast".into(),
+                index,
+            })
+            .collect()
+    }
+
     #[test]
     fn virtual_channels_leave_the_line_in_slot_alone() {
-        let r#virtual = virtual_capture_channels();
-        assert_eq!(r#virtual.len(), 2);
-        assert_eq!(r#virtual[0].id, "zvucast:0");
-        assert_eq!(r#virtual[1].id, "zvucast:1");
-        assert_eq!(r#virtual[0].device_key, VIRTUAL_DEVICE_KEY);
-        assert_eq!(r#virtual[0].device_name, "Zvucast");
-
         let hw = CaptureChan {
             id: "hw:0".into(),
             device_key: "plughw:CARD=Generic_1".into(),
@@ -600,7 +526,7 @@ mod tests {
             index: 0,
         };
         let mut discovered = vec![hw];
-        discovered.extend(virtual_capture_channels());
+        discovered.extend(legacy_virtual_channels());
         discovered.push(CaptureChan {
             id: "zvucast-z1:0".into(),
             device_key: "zvucast-z1".into(),
@@ -646,7 +572,7 @@ mod tests {
             device_name: "Zvucast: Зал".into(),
             index: 0,
         };
-        let legacy = virtual_capture_channels();
+        let legacy = legacy_virtual_channels();
         let mut discovered = vec![mic, cable];
         discovered.extend(legacy);
         // Монитор кабеля иногда приходит с чужим ключом, но с нашей подписью.
@@ -681,7 +607,7 @@ mod tests {
         let views = merge_inputs(&discovered, &[]);
         assert_eq!(capture_target(&views).as_deref(), Some("plughw:CARD=Generic_1"));
         assert!(views.iter().filter(|v| v.device_key == "zvucast-hall").all(|v| v.stream.is_none()));
-        assert_eq!(playback_target(&views).as_deref(), Some("plughw:CARD=Generic_1"));
+        assert_eq!(playback_targets(&views), vec!["plughw:CARD=Generic_1".to_string()]);
     }
 
     #[test]
@@ -699,22 +625,7 @@ mod tests {
         let views = merge_inputs(&discovered, &prefs);
         assert_eq!(capture_target(&views), None);
         assert!(views.iter().filter(|v| v.device_key == "zvucast-hall").all(|v| v.stream.is_none()));
-        assert_eq!(playback_target(&views), None);
-    }
-
-    #[test]
-    fn both_virtual_channels_off_mutes_that_zone_only() {
-        let prefs = vec![
-            InputPref { id: "z:0".into(), name: "л".into(), enabled: false },
-            InputPref { id: "z:1".into(), name: "п".into(), enabled: false },
-        ];
-        let views = merge_inputs(&[
-            ch("z:0", "zvucast-hall", 0),
-            ch("z:1", "zvucast-hall", 1),
-            ch("b:0", "zvucast-bed", 0),
-        ], &prefs);
-        assert!(muted_zone_ids(&views).contains("hall"));
-        assert!(!muted_zone_ids(&views).contains("bed"));
+        assert!(playback_targets(&views).is_empty());
     }
 
     #[test]
@@ -727,13 +638,13 @@ mod tests {
     }
 
     #[test]
-    fn playback_target_ignores_the_placeholder_device() {
+    fn playback_targets_ignores_the_placeholder_device() {
         let placeholder = merge_inputs(&[
             ch("playback:0", "playback", 0),
             ch("playback:1", "playback", 1),
         ], &[]);
         assert!(placeholder.iter().all(|v| v.enabled));
-        assert_eq!(playback_target(&placeholder), None);
+        assert!(playback_targets(&placeholder).is_empty());
 
         let real = merge_inputs(&[
             ch("out:0", "alsa_output.pci.analog-stereo", 0),
@@ -741,15 +652,15 @@ mod tests {
         ], &[]);
         assert!(real.iter().all(|v| v.enabled));
         assert_eq!(
-            playback_target(&real).as_deref(),
-            Some("alsa_output.pci.analog-stereo"),
+            playback_targets(&real),
+            vec!["alsa_output.pci.analog-stereo".to_string()],
         );
     }
 
     #[test]
     fn saved_virtual_name_returns_when_the_device_comes_back() {
         let prefs = vec![InputPref { id: "zvucast:0".into(), name: "Браузер левый".into(), enabled: false }];
-        let views = merge_inputs(&virtual_capture_channels(), &prefs);
+        let views = merge_inputs(&legacy_virtual_channels(), &prefs);
         assert_eq!(views[0].name, "Браузер левый");
         assert!(!views[0].enabled);
         let gone = merge_inputs(&[], &prefs);
@@ -859,10 +770,6 @@ mod tests {
                 "alsa_output.platform-fe00b840.mailbox.stereo-fallback".to_string(),
                 "alsa_output.platform-soc_sound.stereo-fallback".to_string(),
             ]
-        );
-        assert_eq!(
-            playback_target(&views).as_deref(),
-            Some("alsa_output.platform-fe00b840.mailbox.stereo-fallback")
         );
     }
 

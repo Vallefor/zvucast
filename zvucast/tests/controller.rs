@@ -46,7 +46,7 @@ fn zone_stream(tx: &str, zone_id: &str, ips: &[&str], dscp: u8) -> CtlMsg {
     endpoints.sort_by(|a, b| a.ip.cmp(&b.ip));
     CtlMsg::SetEndpoints {
         dscp,
-        zones: vec![ZoneEndpoints { zone_id: zone_id.into(), endpoints, source: None }],
+        zones: vec![ZoneEndpoints { zone_id: zone_id.into(), endpoints }],
     }
 }
 
@@ -174,11 +174,9 @@ impl MockAgent {
         let hello = AgentMsg::Hello {
             node_id: node_id.into(),
             name: name.into(),
-            roles: roles.clone(),
+            roles,
             version: "0.1.0".into(),
             target: String::new(),
-            capture_device: roles.contains(&Role::Tx).then(|| "test".to_string()),
-            playback_device: roles.contains(&Role::Rx).then(|| "test".to_string()),
             inputs: vec![],
             outputs: vec![],
             supports_virtual_output: false,
@@ -199,11 +197,9 @@ impl MockAgent {
         let hello = AgentMsg::Hello {
             node_id: node_id.into(),
             name: name.into(),
-            roles: roles.clone(),
+            roles,
             version: "0.1.0".into(),
             target: String::new(),
-            capture_device: roles.contains(&Role::Tx).then(|| "test".to_string()),
-            playback_device: roles.contains(&Role::Rx).then(|| "test".to_string()),
             inputs: vec![],
             outputs: vec![],
             supports_virtual_output: false,
@@ -230,9 +226,12 @@ impl MockAgent {
             roles: vec![Role::Tx],
             version: "0.1.0".into(),
             target: String::new(),
-            capture_device: Some("plughw:CARD=Generic_1".into()),
-            playback_device: None,
-            inputs: vec![],
+            inputs: vec![zproto::CaptureChan {
+                id: "hw:0".into(),
+                device_key: "plughw:CARD=Generic_1".into(),
+                device_name: "HD-Audio Generic".into(),
+                index: 0,
+            }],
             outputs: vec![],
             supports_virtual_output: true,
             link: None,
@@ -331,7 +330,6 @@ impl MockAgent {
         loop {
             match self.recv_text_ctl().await {
                 CtlMsg::SetPlaybackTarget { .. }
-                | CtlMsg::SetMutedZones { .. }
                 | CtlMsg::SetCaptureTarget { .. } => continue,
                 msg => return msg,
             }
@@ -368,8 +366,6 @@ impl MockAgent {
             roles: vec![Role::Tx, Role::Rx],
             version: "0.1.0".into(),
             target: String::new(),
-            capture_device: Some("cap".into()),
-            playback_device: Some("play".into()),
             inputs: vec![],
             outputs: vec![],
             supports_virtual_output: false,
@@ -453,8 +449,6 @@ async fn node_list_reports_wifi_link() {
         roles: vec![Role::Rx],
         version: "0.1.0".into(),
         target: String::new(),
-        capture_device: None,
-        playback_device: Some("test".into()),
         inputs: vec![],
         outputs: vec![],
         supports_virtual_output: false,
@@ -659,8 +653,6 @@ async fn mixed_node_is_endpoint_and_push_target() {
     })
     .await;
     assert_eq!(node(&nodes, "pc")["roles"], serde_json::json!(["tx", "rx"]));
-    assert_eq!(node(&nodes, "pc")["capture_device"], "cap");
-    assert_eq!(node(&nodes, "pc")["playback_device"], "play");
 }
 
 // Task 8, бриф: зона пушает SetEndpoints только своим членам.
@@ -1016,7 +1008,6 @@ async fn feed_only_zone_hold_sends_empty_endpoints() {
     let port = serve(state).await;
 
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(
         pc.recv_raw_within(2).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
@@ -1029,7 +1020,6 @@ async fn feed_only_zone_hold_sends_empty_endpoints() {
 
     let (status, _) = http_body(port, "PATCH", "/api/nodes/pc", r#"{"virtual_output":true}"#).await;
     assert_eq!(status, 200);
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: true });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSendspin { zones: vec![] });
@@ -1105,7 +1095,6 @@ async fn loud_source_keeps_the_zone_until_every_source_is_quiet() {
     let port = serve(state).await;
 
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(
         pc.recv_raw_within(2).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
@@ -1118,7 +1107,6 @@ async fn loud_source_keeps_the_zone_until_every_source_is_quiet() {
 
     let (status, _) = http_body(port, "PATCH", "/api/nodes/pc", r#"{"virtual_output":true}"#).await;
     assert_eq!(status, 200);
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: true });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSendspin { zones: vec![] });
@@ -1201,7 +1189,7 @@ async fn loud_source_keeps_the_zone_until_every_source_is_quiet() {
         pc.recv_ctl_within(8).await,
         CtlMsg::SetEndpoints {
             dscp: 40,
-            zones: vec![ZoneEndpoints { zone_id: z1.clone(), endpoints: vec![], source: None }],
+            zones: vec![ZoneEndpoints { zone_id: z1.clone(), endpoints: vec![] }],
         }
     );
     assert_eq!(pc.recv_ctl_within(8).await, virtual_send(&z1, vec![]));
@@ -1580,7 +1568,7 @@ async fn patch_channel_map_pushes_set_channel_map() {
     let mut r1 = MockAgent::connect_as_from(port, "r1", Role::Rx, "127.0.0.3").await;
     wait_node(port, "r1").await;
 
-    // PATCH channel_map узла: HTTP 200, карта в теле как была (null), пуша нет.
+    // PATCH channel_map узла: HTTP 200, поле не возвращается, пуша нет.
     let (status, body) = http_body(
         port,
         "PATCH",
@@ -1590,7 +1578,7 @@ async fn patch_channel_map_pushes_set_channel_map() {
     .await;
     assert_eq!(status, 200);
     let body: Value = serde_json::from_str(&body).unwrap();
-    assert!(body["channel_map"].is_null(), "карта узла не меняется: {body}");
+    assert!(body.get("channel_map").is_none(), "карта узла не возвращается: {body}");
     r1.assert_silent_within(2).await;
 
     let on_disk = std::fs::read_to_string(&state_path).unwrap_or_default();
@@ -1610,7 +1598,7 @@ async fn patch_channel_map_pushes_set_channel_map() {
     })
     .await;
     assert_eq!(node(&nodes, "r1")["display_name"], "Кухня");
-    assert!(node(&nodes, "r1")["channel_map"].is_null());
+    assert!(node(&nodes, "r1").get("channel_map").is_none());
 }
 
 // Карта только на узле и без активной зоны на воспроизведение не влияет:
@@ -1635,7 +1623,7 @@ async fn hello_receives_stored_channel_map() {
     let nodes = wait_for(port, |n| n.as_array().is_some_and(|a| a.iter().any(|v| v["name"] == "r1")))
         .await;
     assert_eq!(node(&nodes, "r1")["display_name"], "Кухня");
-    assert_eq!(node(&nodes, "r1")["channel_map"]["out_l"], "l");
+    assert!(node(&nodes, "r1").get("channel_map").is_none());
 }
 
 /// Карта зоны уходит rx-владельцу: на пуске — дефолт (стерео) после Start,
@@ -2091,7 +2079,6 @@ async fn virtual_output_is_stored_and_pushed_only_to_a_capable_node() {
     let port = serve(AppState::with_state(&path)).await;
     let mut pc = MockAgent::connect_virtual(port).await;
 
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(
         pc.recv_raw_within(2).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
@@ -2103,7 +2090,6 @@ async fn virtual_output_is_stored_and_pushed_only_to_a_capable_node() {
 
     let (status, _) = http_body(port, "PATCH", "/api/nodes/pc", r#"{"virtual_output":true}"#).await;
     assert_eq!(status, 200);
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: true });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSendspin { zones: vec![] });
@@ -2119,19 +2105,26 @@ async fn virtual_output_is_stored_and_pushed_only_to_a_capable_node() {
     assert_eq!(pc_json["supports_virtual_output"], true);
     assert_eq!(pc_json["display_name"], "Комната");
 
-    let mut reported = zvucast::inputs::virtual_capture_channels();
-    reported.push(zproto::CaptureChan {
-        id: "hw:0".into(),
-        device_key: "plughw:CARD=Generic_1".into(),
-        device_name: "HD-Audio Generic".into(),
-        index: 0,
-    });
-    reported.push(zproto::CaptureChan {
-        id: "zvucast-hall:0".into(),
-        device_key: "zvucast-hall".into(),
-        device_name: "Zvucast: Зал".into(),
-        index: 0,
-    });
+    let reported = vec![
+        zproto::CaptureChan {
+            id: "zvucast:0".into(),
+            device_key: "zvucast".into(),
+            device_name: "Zvucast".into(),
+            index: 0,
+        },
+        zproto::CaptureChan {
+            id: "hw:0".into(),
+            device_key: "plughw:CARD=Generic_1".into(),
+            device_name: "HD-Audio Generic".into(),
+            index: 0,
+        },
+        zproto::CaptureChan {
+            id: "zvucast-hall:0".into(),
+            device_key: "zvucast-hall".into(),
+            device_name: "Zvucast: Зал".into(),
+            index: 0,
+        },
+    ];
     let inputs = AgentMsg::Inputs { inputs: reported };
     pc.ws.send(Message::Text(serde_json::to_string(&inputs).unwrap())).await.unwrap();
     assert_eq!(
@@ -2198,8 +2191,8 @@ async fn virtual_output_is_stored_and_pushed_only_to_a_capable_node() {
     );
 }
 
-/// Микрофон и virtual в одной зоне: SetEndpoints остаётся одной группой
-/// с `source: None`. Колонка смешивает порт микрофона и порт вида.
+/// Микрофон и virtual в одной зоне: SetEndpoints остаётся одной группой.
+/// Колонка смешивает порт микрофона и порт вида.
 #[tokio::test]
 async fn virtual_feed_does_not_duplicate_endpoints() {
     let path = temp_state_path("virtual-feed");
@@ -2208,7 +2201,6 @@ async fn virtual_feed_does_not_duplicate_endpoints() {
     let port = serve(state).await;
 
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(
         pc.recv_raw_within(2).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
@@ -2224,7 +2216,6 @@ async fn virtual_feed_does_not_duplicate_endpoints() {
 
     let (status, _) = http_body(port, "PATCH", "/api/nodes/pc", r#"{"virtual_output":true}"#).await;
     assert_eq!(status, 200);
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: true });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSendspin { zones: vec![] });
@@ -2248,7 +2239,6 @@ async fn virtual_feed_does_not_duplicate_endpoints() {
     match &endpoints {
         CtlMsg::SetEndpoints { zones, .. } => {
             assert_eq!(zones.len(), 1);
-            assert_eq!(zones[0].source, None);
             assert_eq!(zones.iter().filter(|z| z.zone_id == z1).count(), 1);
         }
         other => panic!("ждали одну группу микрофона, пришло {other:?}"),
@@ -2349,7 +2339,6 @@ async fn spotify_feeds_stay_in_their_zones() {
     let port = serve(state).await;
 
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(
         pc.recv_raw_within(2).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
@@ -2573,7 +2562,6 @@ async fn stolen_speaker_does_not_get_the_earlier_feed_port() {
     let port = serve(state).await;
 
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(
         pc.recv_raw_within(2).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
@@ -2875,7 +2863,6 @@ async fn soloist_key_stays_on_the_transmitter_that_has_it() {
     let path = temp_state_path("soloist-key");
     let port = serve(AppState::with_state(&path)).await;
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(pc.recv_raw_within(2).await, CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
@@ -2892,7 +2879,6 @@ async fn soloist_key_stays_on_the_transmitter_that_has_it() {
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetFeeds { feeds: vec![] });
 
     let mut other = MockAgent::connect_virtual_named(port, "room").await;
-    assert_eq!(other.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(other.recv_raw_within(2).await, CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) });
     assert_eq!(other.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(other.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
@@ -2932,7 +2918,6 @@ async fn spotify_checkbox_off_does_not_start_soloist_even_with_a_key() {
     let path = temp_state_path("spotify-off");
     let port = serve(AppState::with_state(&path)).await;
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(pc.recv_raw_within(2).await, CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
@@ -2986,8 +2971,6 @@ async fn old_hello_has_null_setup() {
         roles: vec![Role::Rx],
         version: "0.1.0".into(),
         target: String::new(),
-        capture_device: None,
-        playback_device: Some("test".into()),
         inputs: vec![],
         outputs: vec![],
         supports_virtual_output: false,
@@ -3006,7 +2989,7 @@ async fn old_hello_has_null_setup() {
     let mut pc = MockAgent { ws };
     assert_eq!(
         pc.recv_raw_within(2).await,
-        CtlMsg::SetPlaybackTarget { device_keys: vec!["test".into()] }
+        CtlMsg::SetPlaybackTarget { device_keys: vec![] }
     );
 
     let (code, body) = http(port, "GET", "/api/nodes").await;
@@ -3023,7 +3006,7 @@ async fn spotify_appends_soloist_issue_on_the_node_json() {
     let mut pc = MockAgent::hello_soloist(open_ws(port, "127.0.0.1").await, "pc", "pc", vec![Role::Rx]).await;
     assert_eq!(
         pc.recv_raw_within(2).await,
-        CtlMsg::SetPlaybackTarget { device_keys: vec!["test".into()] }
+        CtlMsg::SetPlaybackTarget { device_keys: vec![] }
     );
 
     let (status, patch_body) = http_body(port, "PATCH", "/api/nodes/pc", r#"{"spotify":true}"#).await;
@@ -3043,7 +3026,6 @@ async fn sendspin_checkbox_off_does_not_start_clients() {
     let path = temp_state_path("sendspin-off");
     let port = serve(AppState::with_state(&path)).await;
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(pc.recv_raw_within(2).await, CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
@@ -3085,7 +3067,6 @@ async fn sendspin_follows_zones_when_enabled() {
     let path = temp_state_path("sendspin-zones");
     let port = serve(AppState::with_state(&path)).await;
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(pc.recv_raw_within(2).await, CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
@@ -3114,7 +3095,6 @@ async fn sendspin_follows_zones_when_enabled() {
     assert_eq!(pc.recv_ctl_within(2).await, CtlMsg::SetFeeds { feeds: vec![] });
 
     let mut other = MockAgent::connect_virtual_named(port, "room").await;
-    assert_eq!(other.recv_ctl_within(2).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(other.recv_raw_within(2).await, CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) });
     assert_eq!(other.recv_ctl_within(2).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(other.recv_ctl_within(2).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
@@ -3170,7 +3150,7 @@ async fn recv_raw(agent: &mut MockAgent) -> CtlMsg {
         .expect("не дождались CtlMsg")
 }
 
-/// Hello и смена prefs шлют цель захвата, заглушённые зоны и цель выхода.
+/// Hello и смена prefs шлют цель захвата и цель выхода.
 #[tokio::test]
 async fn ui_targets_follow_hello_and_prefs() {
     let path = temp_state_path("ui-targets");
@@ -3179,7 +3159,7 @@ async fn ui_targets_follow_hello_and_prefs() {
     let mut spk = MockAgent::connect(port, "spk").await;
     assert_eq!(
         recv_raw(&mut spk).await,
-        CtlMsg::SetPlaybackTarget { device_keys: vec!["test".into()] }
+        CtlMsg::SetPlaybackTarget { device_keys: vec![] }
     );
 
     let mut ws = open_ws(port, "127.0.0.1").await;
@@ -3197,8 +3177,6 @@ async fn ui_targets_follow_hello_and_prefs() {
         roles: vec![Role::Rx],
         version: "0.1.0".into(),
         target: String::new(),
-        capture_device: None,
-        playback_device: None,
         inputs: vec![],
         outputs: outs.collect(),
         supports_virtual_output: false,
@@ -3227,12 +3205,10 @@ async fn ui_targets_follow_hello_and_prefs() {
     );
 
     let mut pc = MockAgent::connect_virtual(port).await;
-    assert_eq!(recv_raw(&mut pc).await, CtlMsg::SetVirtualOutput { enabled: false });
     assert_eq!(
         recv_raw(&mut pc).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
     );
-    assert_eq!(recv_raw(&mut pc).await, CtlMsg::SetMutedZones { zones: vec![] });
     assert_eq!(recv_raw(&mut pc).await, CtlMsg::SetVirtualZones { zones: vec![] });
     assert_eq!(recv_raw(&mut pc).await, CtlMsg::SetSoloist { api_key: None, zones: vec![] });
     assert_eq!(recv_raw(&mut pc).await, CtlMsg::SetSendspin { zones: vec![] });
@@ -3258,7 +3234,6 @@ async fn ui_targets_follow_hello_and_prefs() {
         recv_raw(&mut pc).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
     );
-    assert_eq!(recv_raw(&mut pc).await, CtlMsg::SetMutedZones { zones: vec![] });
 
     let (status, _) = http_body(
         port,
@@ -3271,10 +3246,6 @@ async fn ui_targets_follow_hello_and_prefs() {
     assert_eq!(
         recv_raw(&mut pc).await,
         CtlMsg::SetCaptureTarget { device_key: Some("plughw:CARD=Generic_1".into()) }
-    );
-    assert_eq!(
-        recv_raw(&mut pc).await,
-        CtlMsg::SetMutedZones { zones: vec!["hall".into()] }
     );
 }
 

@@ -17,6 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use zproto::VirtualZone;
 
+use crate::pw;
 use crate::virtual_output::{self, cable_ready};
 
 const DATA_ROOT: &str = "/var/lib/zvucast/soloist";
@@ -28,25 +29,6 @@ pub fn sink_name(zone_id: &str) -> String {
 
 pub fn monitor_name(zone_id: &str) -> String {
     format!("zvucast-spotify-{zone_id}-monitor")
-}
-
-pub fn deactivate_frame() -> String {
-    r#"{"type":"command","command":"deactivate"}"#.to_string()
-}
-
-fn process_name(zone_id: &str) -> String {
-    format!("zvucast-spotify-{zone_id}")
-}
-
-/// Spotify важнее виртуального выхода, тот важнее line-in.
-pub fn zone_source(zone_id: &str, spotify: bool, linked: bool) -> Option<String> {
-    if spotify {
-        Some(monitor_name(zone_id))
-    } else if linked {
-        Some(virtual_output::monitor_name(zone_id))
-    } else {
-        None
-    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -78,13 +60,12 @@ struct Slot {
     /// Интерфейс, с которым слот объявлен. Смена имени гасит слот.
     iface: String,
     stop: Arc<AtomicBool>,
-    deactivate: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 /// Слот остаётся, пока интерфейс тот же и в списке есть зона с тем же id и именем.
 /// `None` — активного интерфейса нет, объявление гасится.
-fn keep_announcement(
+pub(crate) fn keep_announcement(
     slot_zone: &str,
     slot_name: &str,
     slot_iface: &str,
@@ -103,7 +84,6 @@ fn keep_announcement(
 pub struct Receivers {
     slots: Vec<Slot>,
     active: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    deactivate_flags: Arc<Mutex<std::collections::BTreeMap<String, Arc<AtomicBool>>>>,
     key: Option<String>,
     /// Интерфейс, чей адрес Soloist объявляет в mDNS. Пусто — активного нет, слоты гасятся.
     iface: String,
@@ -114,7 +94,6 @@ impl Default for Receivers {
         Self {
             slots: Vec::new(),
             active: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
-            deactivate_flags: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             key: None,
             iface: String::new(),
         }
@@ -134,17 +113,6 @@ impl Receivers {
 
     pub fn has_zones(&self) -> bool {
         !self.slots.is_empty()
-    }
-
-    /// Пока флаг поднят, цикл сокета шлёт кадр и после успешной отправки опускает его.
-    /// Сокета нет — флаг остаётся, следующая попытка повторит. Зоны без слота — no-op.
-    pub fn request_deactivate(&self, zone_id: &str) {
-        let Ok(map) = self.deactivate_flags.lock() else {
-            return;
-        };
-        if let Some(flag) = map.get(zone_id) {
-            flag.store(true, Ordering::Relaxed);
-        }
     }
 
     pub fn set_iface(&mut self, iface: &str) {
@@ -173,7 +141,7 @@ impl Receivers {
             if ok {
                 kept.push(slot);
             } else {
-                stop_slot(slot, &self.active, &self.deactivate_flags);
+                stop_slot(slot, &self.active);
             }
         }
         self.slots = kept;
@@ -189,14 +157,13 @@ impl Receivers {
                 key.clone(),
                 self.iface.clone(),
                 self.active.clone(),
-                self.deactivate_flags.clone(),
             ));
         }
     }
 
     fn stop_all(&mut self) {
         for slot in self.slots.drain(..) {
-            stop_slot(slot, &self.active, &self.deactivate_flags);
+            stop_slot(slot, &self.active);
         }
         self.key = None;
         if let Ok(mut active) = self.active.lock() {
@@ -210,50 +177,33 @@ fn start_slot(
     key: String,
     iface: String,
     active: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    deactivate_flags: Arc<Mutex<std::collections::BTreeMap<String, Arc<AtomicBool>>>>,
 ) -> Slot {
     let stop = Arc::new(AtomicBool::new(false));
-    let deactivate = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = deactivate_flags.lock() {
-        map.insert(zone.zone_id.clone(), deactivate.clone());
-    }
     let stop_thread = stop.clone();
     let zone_id = zone.zone_id.clone();
     let name = zone.name.clone();
-    let deactivate_thread = deactivate.clone();
     let iface_slot = iface.clone();
     let thread = thread::Builder::new()
         .name(format!("soloist-{zone_id}"))
-        .spawn(move || run_zone(zone_id, name, key, iface, active, stop_thread, deactivate_thread))
+        .spawn(move || run_zone(zone_id, name, key, iface, active, stop_thread))
         .ok();
     Slot {
         zone_id: zone.zone_id.clone(),
         name: zone.name.clone(),
         iface: iface_slot,
         stop,
-        deactivate,
         thread,
     }
 }
 
-fn stop_slot(
-    slot: Slot,
-    active: &Mutex<std::collections::BTreeSet<String>>,
-    deactivate_flags: &Mutex<std::collections::BTreeMap<String, Arc<AtomicBool>>>,
-) {
+fn stop_slot(slot: Slot, active: &Mutex<std::collections::BTreeSet<String>>) {
     slot.stop.store(true, Ordering::Relaxed);
-    if let Ok(mut map) = deactivate_flags.lock() {
-        map.remove(&slot.zone_id);
-    }
     if let Ok(mut set) = active.lock() {
         set.remove(&slot.zone_id);
     }
     if let Some(thread) = slot.thread {
         let _ = thread.join();
     }
-    let _ = Command::new("pkill")
-        .args(["-f", &format!("pw-loopback --name {}", process_name(&slot.zone_id))])
-        .status();
     let _ = Command::new("pkill")
         .args(["-f", &format!("--data-dir {DATA_ROOT}/{}", slot.zone_id)])
         .status();
@@ -266,7 +216,6 @@ fn run_zone(
     iface: String,
     active: Arc<Mutex<std::collections::BTreeSet<String>>>,
     stop: Arc<AtomicBool>,
-    deactivate: Arc<AtomicBool>,
 ) {
     let mut backoff = Duration::from_secs(1);
     let cable = loop {
@@ -296,10 +245,9 @@ fn run_zone(
         let watch_flag = watch_stop.clone();
         let watch_id = zone_id.clone();
         let watch_active = active.clone();
-        let watch_deactivate = deactivate.clone();
         let watcher = thread::Builder::new()
             .name(format!("soloist-ws-{zone_id}"))
-            .spawn(move || watch(&watch_id, &watch_active, &watch_flag, &watch_deactivate))
+            .spawn(move || watch(&watch_id, &watch_active, &watch_flag))
             .ok();
         let status = loop {
             if stop.load(Ordering::Relaxed) {
@@ -349,19 +297,16 @@ fn sink_props(zone_id: &str) -> String {
 
 fn ensure_cable(zone_id: &str) -> Result<Option<virtual_output::HeldSink>> {
     let sink = sink_name(zone_id);
-    if virtual_output::dump_text().ok().is_some_and(|dump| cable_ready(&dump, &sink)) {
+    if pw::dump_text().ok().is_some_and(|dump| cable_ready(&dump, &sink)) {
         return Ok(None);
     }
-    let _ = Command::new("pkill")
-        .args(["-f", &format!("pw-loopback --name {}", process_name(zone_id))])
-        .status();
     let mut child = virtual_output::spawn_null_sink(&sink_props(zone_id))
         .context("синк для soloist не запустился")?;
     for _ in 0..40 {
         if child.try_wait().ok().flatten().is_some() {
             anyhow::bail!("синк soloist завершился");
         }
-        if virtual_output::dump_text().ok().is_some_and(|dump| cable_ready(&dump, &sink)) {
+        if pw::dump_text().ok().is_some_and(|dump| cable_ready(&dump, &sink)) {
             return Ok(Some(child));
         }
         thread::sleep(Duration::from_millis(50));
@@ -412,7 +357,6 @@ fn watch(
     zone_id: &str,
     active: &Mutex<std::collections::BTreeSet<String>>,
     stop: &AtomicBool,
-    deactivate: &AtomicBool,
 ) {
     let data = format!("{DATA_ROOT}/{zone_id}");
     while !stop.load(Ordering::Relaxed) {
@@ -442,12 +386,6 @@ fn watch(
                 Err(tungstenite::Error::Io(err))
                     if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
                 {
-                    if deactivate.load(Ordering::Relaxed) {
-                        match socket.send(tungstenite::Message::Text(deactivate_frame().into())) {
-                            Ok(()) => deactivate.store(false, Ordering::Relaxed),
-                            Err(_) => break,
-                        }
-                    }
                     continue;
                 }
                 Err(_) => break,
@@ -519,13 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn spotify_source_beats_the_virtual_output() {
-        assert_eq!(zone_source("hall", true, true).as_deref(), Some("zvucast-spotify-hall-monitor"));
-        assert_eq!(zone_source("hall", false, true).as_deref(), Some("zvucast-hall-monitor"));
-        assert_eq!(zone_source("hall", false, false), None);
-    }
-
-    #[test]
     fn spotify_sink_owns_its_quantum() {
         let props = sink_props("hall");
         assert!(props.contains("\"node.name\":\"zvucast-spotify-hall\""), "{props}");
@@ -534,13 +465,5 @@ mod tests {
         assert!(!props.contains("lock-quantum"), "{props}");
         assert!(!props.contains("node.latency"), "{props}");
         assert!(!props.contains("priority.driver"), "{props}");
-    }
-
-    #[test]
-    fn deactivate_frame_is_the_soloist_command() {
-        assert_eq!(
-            deactivate_frame(),
-            r#"{"type":"command","command":"deactivate"}"#
-        );
     }
 }

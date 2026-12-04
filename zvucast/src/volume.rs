@@ -133,14 +133,19 @@ fn push_unique_alias(
 
 /// `node.name`, либо единственный узел с такой картой или описанием.
 pub fn node_name_for(dump: &str, key: &str) -> Option<String> {
+    let items = parse_items(dump);
+    node_name_in(&items, key)
+}
+
+fn node_name_in(items: &[serde_json::Value], key: &str) -> Option<String> {
     if key.is_empty() {
         return None;
     }
-    if object_id(dump, key).is_some() {
+    if object_id_in(items, key).is_some() {
         return Some(key.to_string());
     }
     let mut hits = Vec::new();
-    for item in parse_items(dump) {
+    for item in items {
         let Some(props) = item.pointer("/info/props") else { continue };
         let class = props.get("media.class").and_then(|v| v.as_str());
         if class != Some("Audio/Sink") && class != Some("Audio/Source") {
@@ -160,28 +165,26 @@ pub fn node_name_for(dump: &str, key: &str) -> Option<String> {
 
 pub fn object_id(dump: &str, node_name: &str) -> Option<u32> {
     let items = parse_items(dump);
-    let id = named_item(&items, node_name)?.get("id")?.as_u64()?;
+    object_id_in(&items, node_name)
+}
+
+fn object_id_in(items: &[serde_json::Value], node_name: &str) -> Option<u32> {
+    let id = named_item(items, node_name)?.get("id")?.as_u64()?;
     u32::try_from(id).ok()
 }
 
 pub fn read_dump() -> Option<String> {
-    let out = std::process::Command::new("timeout")
-        .args(["1", "pw-dump"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
+    let text = crate::pw::dump_text_timeout(1).ok()?;
     text.starts_with('[').then_some(text)
 }
 
 pub fn set_cubic(node_name: &str, cubic: f64) -> anyhow::Result<()> {
-    let dump = read_dump().ok_or_else(|| anyhow::anyhow!("pw-dump не дал дамп"))?;
-    let Some(resolved) = node_name_for(&dump, node_name) else {
+    let items = crate::pw::dump_json_timeout(1)
+        .ok_or_else(|| anyhow::anyhow!("pw-dump не дал дамп"))?;
+    let Some(resolved) = node_name_in(&items, node_name) else {
         bail!("узел {node_name} не найден");
     };
-    let Some(id) = object_id(&dump, &resolved) else {
+    let Some(id) = object_id_in(&items, &resolved) else {
         bail!("узел {node_name} не найден");
     };
     let value = format!("{cubic:.4}");

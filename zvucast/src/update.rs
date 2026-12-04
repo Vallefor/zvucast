@@ -163,16 +163,18 @@ pub fn sums_url_ok(url: &str) -> bool {
     asset_url_ok(&url.replacen("SHA256SUMS", "zvucast-x86_64", 1), "x86_64") && url.ends_with("/SHA256SUMS")
 }
 
+const REPO_URL: &str = "https://github.com/Vallefor/zvucast";
+
 /// `Location` с `https://github.com/Vallefor/zvucast/releases/latest`.
 /// За редиректом не идём: страница тега нам не нужна, а `github.com` в
 /// список хостов ассетов не входит.
 pub fn tag_from_latest_location(location: &str) -> Result<String, String> {
-    const PREFIX: &str = "https://github.com/Vallefor/zvucast/releases/tag/v";
-    let version = location.strip_prefix(PREFIX).ok_or("чужой редирект")?;
+    let prefix = format!("{REPO_URL}/releases/tag/v");
+    let version = location.strip_prefix(&prefix).ok_or("чужой редирект")?;
     if version.is_empty() || version.contains(['/', '?', '#']) {
         return Err("чужой редирект".into());
     }
-    let probe = format!("https://github.com/Vallefor/zvucast/releases/download/v{version}/zvucast-x86_64");
+    let probe = format!("{REPO_URL}/releases/download/v{version}/zvucast-x86_64");
     if !asset_url_ok(&probe, "x86_64") {
         return Err("тег".into());
     }
@@ -180,14 +182,14 @@ pub fn tag_from_latest_location(location: &str) -> Result<String, String> {
 }
 
 pub fn sums_download_url(version: &str) -> String {
-    format!("https://github.com/Vallefor/zvucast/releases/download/v{version}/SHA256SUMS")
+    format!("{REPO_URL}/releases/download/v{version}/SHA256SUMS")
 }
 
 /// Тот же вход, что раньше отдавал `releases/latest` API: JSON с тегом и
 /// каноническими адресами плюс текст `SHA256SUMS`. Адрес файла берётся из
 /// имени в суммах, не из чужого JSON.
 pub fn release_documents(version: &str, sums: &str) -> Result<(String, String), String> {
-    let probe = format!("https://github.com/Vallefor/zvucast/releases/download/v{version}/zvucast-x86_64");
+    let probe = format!("{REPO_URL}/releases/download/v{version}/zvucast-x86_64");
     if !asset_url_ok(&probe, "x86_64") {
         return Err("тег".into());
     }
@@ -200,7 +202,7 @@ pub fn release_documents(version: &str, sums: &str) -> Result<(String, String), 
         if !TARGETS.contains(&target) {
             continue;
         }
-        let url = format!("https://github.com/Vallefor/zvucast/releases/download/v{version}/{name}");
+        let url = format!("{REPO_URL}/releases/download/v{version}/{name}");
         if !asset_url_ok(&url, target) {
             return Err("чужой адрес".into());
         }
@@ -223,7 +225,7 @@ pub async fn fetch_latest() -> Result<(String, String), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let response = lookup
-        .get("https://github.com/Vallefor/zvucast/releases/latest")
+        .get(format!("{REPO_URL}/releases/latest"))
         .header("User-Agent", "zvucast")
         .send()
         .await

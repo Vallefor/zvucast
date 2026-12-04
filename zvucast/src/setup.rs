@@ -15,12 +15,10 @@ const QUANTUM_CONF: &str = "/etc/pipewire/pipewire.conf.d/99-zvucast-quantum.con
 const LATENCY_CONF: &str = "/etc/wireplumber/wireplumber.conf.d/99-zvucast-latency.conf";
 
 const QUANTUM_MARKS: &[&str] = &[
-    "Часы машины не запираем",
     "default.clock.rate = 48000",
     "default.clock.allowed-rates = [ 48000 ]",
 ];
-/// Общий период 128, период 128 у HiFiBerry, запас наушников bcm2835.
-/// Размер кольца HiFiBerry не фиксируем: 4 периода для PLAY=5, 20 для PLAY=40.
+/// Общий период 128, период 128 у HiFiBerry, запас наушников bcm2835 и UCA202.
 const LATENCY_MARKS: &[&str] = &[
     "api.alsa.period-size = 128",
     "api.alsa.headroom = 0",
@@ -30,8 +28,6 @@ const LATENCY_MARKS: &[&str] = &[
     "api.alsa.headroom = 2048",
     "api.alsa.disable-batch = false",
     "alsa.card_name = \"snd_rpi_hifiberry_dac\"",
-    "HiFiBerry ест период 128",
-    "api.alsa.headroom = 1920",
     "alsa.card_name = \"USB Audio CODEC\"",
     "api.alsa.period-size = 960",
     "api.alsa.period-num = 16",
@@ -311,13 +307,34 @@ fn marks_ok(text: &str, marks: &[&str]) -> bool {
     marks.iter().all(|mark| text.contains(mark))
 }
 
+fn has_uncommented(text: &str, needle: &str) -> bool {
+    text.lines()
+        .map(str::trim_start)
+        .any(|line| !line.starts_with('#') && line.contains(needle))
+}
+
+/// Проверяет, что в блоке правила `snd_rpi_hifiberry_dac` выставлен `api.alsa.period-size = 128`.
+fn hifiberry_period_ok(latency: &str) -> bool {
+    let Some(pos) = latency.find("alsa.card_name = \"snd_rpi_hifiberry_dac\"") else {
+        return false;
+    };
+    let tail = &latency[pos..];
+    let block = tail
+        .find("alsa.card_name = \"USB Audio CODEC\"")
+        .map_or(tail, |end| &tail[..end]);
+    has_uncommented(block, "api.alsa.period-size = 128")
+}
+
 /// Дропы установщика на месте: часы машины не заперты, частота 48 кГц,
 /// период 128 у HiFiBerry, большой буфер у встроенного джека Pi.
 /// Старый файл с `clock.quantum` или без правила Headphones — нет.
 fn quanta_ok(quantum: Option<&str>, latency: Option<&str>) -> bool {
     match (quantum, latency) {
         (Some(quantum), Some(latency)) => {
-            marks_ok(quantum, QUANTUM_MARKS) && marks_ok(latency, LATENCY_MARKS)
+            marks_ok(quantum, QUANTUM_MARKS)
+                && !has_uncommented(quantum, "default.clock.quantum")
+                && marks_ok(latency, LATENCY_MARKS)
+                && hifiberry_period_ok(latency)
         }
         _ => false,
     }
@@ -679,9 +696,9 @@ mod tests {
             "@audio - rtprio 95\n".into(),
         );
         host.files
-            .insert(QUANTUM_CONF.into(), QUANTUM_MARKS.join("\n"));
+            .insert(QUANTUM_CONF.into(), QUANTUM_BODY.into());
         host.files
-            .insert(LATENCY_CONF.into(), LATENCY_MARKS.join("\n"));
+            .insert(LATENCY_CONF.into(), LATENCY_BODY.into());
         host.files
             .insert("/run/user/1000/pipewire-0".into(), String::new());
         host.answer(
@@ -767,9 +784,10 @@ mod tests {
         let mut host = healthy_debian();
         host.files.insert(
             LATENCY_CONF.into(),
-            LATENCY_MARKS
-                .join("\n")
-                .replace("HiFiBerry ест период 128", "HiFiBerry ест период 256"),
+            LATENCY_BODY.replace(
+                "api.alsa.period-size = 128\n        api.alsa.period-num = 20",
+                "api.alsa.period-size = 256\n        api.alsa.period-num = 20",
+            ),
         );
         assert!(inspect(&host)
             .setup

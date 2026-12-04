@@ -154,19 +154,16 @@ pub mod proto {
             version: String,
             #[serde(default)]
             target: String,
-            capture_device: Option<String>,
-            playback_device: Option<String>,
-            /// Каналы захвата, которые агент видит на узле. Пусто у старых
-            /// агентов и у узлов без роли tx.
+            /// Каналы захвата, которые агент видит на узле.
             #[serde(default)]
             inputs: Vec<CaptureChan>,
-            /// Каналы воспроизведения. Пусто у старых агентов и у узлов без роли rx.
+            /// Каналы воспроизведения.
             #[serde(default)]
             outputs: Vec<CaptureChan>,
-            /// TX на PipeWire умеет поднять виртуальный выход. Старые агенты поле не шлют.
+            /// TX на PipeWire умеет поднять виртуальный выход.
             #[serde(default)]
             supports_virtual_output: bool,
-            /// Канал сессии. Старые агенты поле не шлют.
+            /// Канал сессии.
             #[serde(default)]
             link: Option<LinkKind>,
             #[serde(default)]
@@ -222,9 +219,6 @@ pub mod proto {
     pub struct ZoneEndpoints {
         pub zone_id: String,
         pub endpoints: Vec<Endpoint>,
-        /// Имя PipeWire-источника этой зоны. None — общая голова (line-in).
-        #[serde(default)]
-        pub source: Option<String>,
     }
 
     /// Зона, для которой на передатчике нужен свой виртуальный выход.
@@ -262,11 +256,6 @@ pub mod proto {
     pub enum CtlMsg {
         Start,
         Stop,
-        SetParam {
-            jb_ms: Option<u32>,
-            rx_buffer_us: Option<u32>,
-            rx_latency_us: Option<u32>,
-        },
         SetEndpoints {
             zones: Vec<ZoneEndpoints>,
             dscp: u8,
@@ -305,8 +294,6 @@ pub mod proto {
         SetSendspin { zones: Vec<VirtualZone> },
         /// Потоки видов хозяина. Пустой список снимает все. Одна запись — одна зона одного вида.
         SetFeeds { feeds: Vec<FeedSend> },
-        /// Создать или убрать виртуальный выход zvucast.
-        SetVirtualOutput { enabled: bool },
         /// Куда смотрит захват. None — голова без цели (на PipeWire это тишина).
         SetCaptureTarget { device_key: Option<String> },
         /// Куда играет rx. Пустой вектор — запасной sink; непустой — играть только в эти узлы.
@@ -319,8 +306,6 @@ pub mod proto {
             #[serde(default)]
             devices: Vec<DeviceVolume>,
         },
-        /// Зоны, чей монитор не подмешивается: id в множестве → source зоны None.
-        SetMutedZones { zones: Vec<String> },
         ApplyUpdate {
             version: String,
             url: String,
@@ -355,8 +340,6 @@ mod tests {
             roles: vec![Role::Tx, Role::Rx],
             version: "0.1.0".into(),
             target: String::new(),
-            capture_device: Some("plughw:CARD=Generic_1".into()),
-            playback_device: Some("plughw:CARD=Generic_1".into()),
             inputs: vec![],
             outputs: vec![],
             supports_virtual_output: false,
@@ -372,7 +355,7 @@ mod tests {
 
     #[test]
     fn hello_without_virtual_support_defaults_false() {
-        let raw = r#"{"type":"Hello","node_id":"n","name":"pc","roles":["tx"],"version":"0.1.0","capture_device":null,"playback_device":null,"inputs":[],"outputs":[]}"#;
+        let raw = r#"{"type":"Hello","node_id":"n","name":"pc","roles":["tx"],"version":"0.1.0","inputs":[],"outputs":[]}"#;
         let AgentMsg::Hello { supports_virtual_output, link, .. } = serde_json::from_str(raw).unwrap() else {
             panic!("не hello");
         };
@@ -393,9 +376,6 @@ mod tests {
         let s = serde_json::to_string(&inputs).unwrap();
         assert_eq!(serde_json::from_str::<AgentMsg>(&s).unwrap(), inputs);
 
-        let on = CtlMsg::SetVirtualOutput { enabled: true };
-        assert_eq!(serde_json::from_str::<CtlMsg>(&serde_json::to_string(&on).unwrap()).unwrap(), on);
-
         let target = CtlMsg::SetCaptureTarget { device_key: Some("zvucast".into()) };
         assert_eq!(serde_json::from_str::<CtlMsg>(&serde_json::to_string(&target).unwrap()).unwrap(), target);
 
@@ -404,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_and_mute_messages_roundtrip() {
+    fn playback_target_messages_roundtrip() {
         let play = CtlMsg::SetPlaybackTarget {
             device_keys: vec!["alsa_output.pci.analog-stereo".into()],
         };
@@ -413,13 +393,6 @@ mod tests {
         let clear = CtlMsg::SetPlaybackTarget { device_keys: vec![] };
         assert_eq!(serde_json::from_str::<CtlMsg>(&serde_json::to_string(&clear).unwrap()).unwrap(), clear);
 
-        let muted = CtlMsg::SetMutedZones { zones: vec!["hall".into(), "bed".into()] };
-        assert_eq!(serde_json::from_str::<CtlMsg>(&serde_json::to_string(&muted).unwrap()).unwrap(), muted);
-
-        let none = CtlMsg::SetMutedZones { zones: vec![] };
-        assert_eq!(serde_json::from_str::<CtlMsg>(&serde_json::to_string(&none).unwrap()).unwrap(), none);
-
-        // Старое сообщение без новых вариантов читается как раньше.
         let start = r#"{"type":"Start"}"#;
         assert_eq!(serde_json::from_str::<CtlMsg>(start).unwrap(), CtlMsg::Start);
         let capture = r#"{"type":"SetCaptureTarget","device_key":"zvucast"}"#;
@@ -427,29 +400,6 @@ mod tests {
             serde_json::from_str::<CtlMsg>(capture).unwrap(),
             CtlMsg::SetCaptureTarget { device_key: Some("zvucast".into()) }
         );
-    }
-
-    #[test]
-    fn hello_minimal_devices_null() {
-        let m = AgentMsg::Hello {
-            node_id: "test".into(),
-            name: "opi-rx2".into(),
-            roles: vec![Role::Rx],
-            version: "0.1.0".into(),
-            target: String::new(),
-            capture_device: None,
-            playback_device: Some("plughw:CARD=Codec".into()),
-            inputs: vec![],
-            outputs: vec![],
-            supports_virtual_output: false,
-            link: None,
-            setup: Some(vec![]),
-            soloist: SoloistState::Unknown,
-            soloist_command: String::new(),
-        };
-        let s = serde_json::to_string(&m).unwrap();
-        assert!(s.contains("\"capture_device\":null"), "нет устройства — null: {s}");
-        assert_eq!(serde_json::from_str::<AgentMsg>(&s).unwrap(), m);
     }
 
     #[test]
@@ -489,8 +439,7 @@ mod tests {
 
     #[test]
     fn ctl_roundtrip() {
-        for m in [CtlMsg::Start, CtlMsg::Stop, CtlMsg::DisableController,
-                  CtlMsg::SetParam { jb_ms: Some(5), rx_buffer_us: None, rx_latency_us: None }] {
+        for m in [CtlMsg::Start, CtlMsg::Stop, CtlMsg::DisableController] {
             let s = serde_json::to_string(&m).unwrap();
             assert_eq!(serde_json::from_str::<CtlMsg>(&s).unwrap(), m);
         }
@@ -525,12 +474,10 @@ mod tests {
     fn hello_link_roundtrip() {
         let m = AgentMsg::Hello {
             node_id: "u-1".into(),
-            name: "opi".into(),
+            name: "node".into(),
             roles: vec![Role::Rx],
             version: "0.1".into(),
             target: String::new(),
-            capture_device: None,
-            playback_device: None,
             inputs: vec![],
             outputs: vec![],
             supports_virtual_output: false,
@@ -552,9 +499,11 @@ mod tests {
     #[test]
     fn hello_carries_node_id() {
         let m = AgentMsg::Hello {
-            node_id: "u-1".into(), name: "opi".into(), roles: vec![Role::Rx],
-            version: "0.1".into(), target: String::new(), capture_device: None,
-            playback_device: Some("plughw:CARD=Codec".into()),
+            node_id: "u-1".into(),
+            name: "node".into(),
+            roles: vec![Role::Rx],
+            version: "0.1".into(),
+            target: String::new(),
             inputs: vec![],
             outputs: vec![],
             supports_virtual_output: false,
@@ -605,12 +554,10 @@ mod tests {
                 ZoneEndpoints {
                     zone_id: "зал".into(),
                     endpoints: vec![Endpoint { ip: "192.0.2.36".into(), port: 5004 }],
-                    source: None,
                 },
                 ZoneEndpoints {
                     zone_id: "спальня".into(),
                     endpoints: vec![Endpoint { ip: "192.0.2.99".into(), port: 5004 }],
-                    source: None,
                 },
             ],
             dscp: 40,
@@ -620,11 +567,6 @@ mod tests {
         assert!(s.contains("\"zone_id\":\"зал\""));
         assert!(s.contains("192.0.2.36"));
         assert_eq!(serde_json::from_str::<CtlMsg>(&s).unwrap(), m);
-        let without_source = r#"{"type":"SetEndpoints","zones":[{"zone_id":"зал","endpoints":[{"ip":"192.0.2.36","port":5004}]}],"dscp":40}"#;
-        let CtlMsg::SetEndpoints { zones, .. } = serde_json::from_str(without_source).unwrap() else {
-            panic!("не SetEndpoints");
-        };
-        assert_eq!(zones[0].source, None);
         let named = CtlMsg::SetVirtualZones {
             zones: vec![VirtualZone { zone_id: "z1".into(), name: "Зал".into() }],
         };

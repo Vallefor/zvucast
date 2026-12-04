@@ -203,7 +203,7 @@ fn feed_disabled(kind: FeedKind) -> &'static str {
     }
 }
 
-fn trimmed_source(src: ZoneSource) -> Option<ZoneSource> {
+pub(crate) fn trimmed_source(src: ZoneSource) -> Option<ZoneSource> {
     let id = src.node_id().trim();
     if id.is_empty() {
         return None;
@@ -477,29 +477,6 @@ pub fn owner_maps(state: &State) -> HashMap<String, ChannelMap> {
     out
 }
 
-/// Карты источников для одной колонки. Один источник — пустой список:
-/// колонка по-прежнему кладёт `maps[member]` после микшера.
-/// Несколько — своя карта на источник; нет записи — общая карта колонки.
-pub fn source_channel_maps(zone: &Zone, member: &str) -> Vec<(String, ChannelMap)> {
-    let sources = zone.source_ids();
-    if sources.len() < 2 {
-        return Vec::new();
-    }
-    let fallback = zone.maps.get(member).copied().unwrap_or_default();
-    sources
-        .into_iter()
-        .map(|src| {
-            let map = zone
-                .source_maps
-                .get(member)
-                .and_then(|by| by.get(&src))
-                .copied()
-                .unwrap_or(fallback);
-            (src, map)
-        })
-        .collect()
-}
-
 /// Для членов зоны без записи в `maps` копирует `nodes[id].channel_map`
 /// или стерео. `true` — что-то дописали.
 pub fn migrate_maps(state: &mut State) -> bool {
@@ -612,25 +589,6 @@ mod tests {
         let g = zone_groups(&s);
         assert_eq!(g["tx1"][0].members, vec!["r1".to_string(), "r2".to_string()]);
         assert_eq!(g["tx2"][0].members, vec!["r1".to_string(), "r2".to_string()]);
-    }
-
-    #[test]
-    fn each_source_keeps_its_own_channel_map() {
-        let mut zone = z("A", "tx1", &["r1"], true, 1);
-        zone.set_sources(vec![
-            ZoneSource::Line("tx1".into()),
-            ZoneSource::Line("tx2".into()),
-        ]);
-        zone.maps.insert("r1".into(), ChannelMap { out_l: Some(ChanSel::L), out_r: Some(ChanSel::L) });
-        zone.source_maps.entry("r1".into()).or_default().insert(
-            "tx2".into(),
-            ChannelMap { out_l: Some(ChanSel::R), out_r: None },
-        );
-        let maps = source_channel_maps(&zone, "r1");
-        assert_eq!(maps[0].0, "tx1");
-        assert_eq!(maps[0].1, zone.maps["r1"], "нет своей карты — общая колонки");
-        assert_eq!(maps[1].1.out_l, Some(ChanSel::R));
-        assert!(source_channel_maps(&z("B", "tx1", &["r1"], true, 1), "r1").is_empty());
     }
 
     #[test]

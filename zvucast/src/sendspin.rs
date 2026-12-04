@@ -60,7 +60,6 @@ pub enum Note {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneEffect {
     pub zone_id: String,
-    pub deactivate: bool,
     pub enter_external: bool,
     pub exit_external: bool,
 }
@@ -132,7 +131,6 @@ impl ZoneTable {
                     entry.holder = Holder::Spotify;
                     effects.push(ZoneEffect {
                         zone_id: zone_id.clone(),
-                        deactivate: false,
                         enter_external: true,
                         exit_external: false,
                     });
@@ -141,7 +139,6 @@ impl ZoneTable {
                 match entry.holder {
                     Holder::Sendspin => effects.push(ZoneEffect {
                         zone_id: zone_id.clone(),
-                        deactivate: false,
                         enter_external: false,
                         exit_external: false,
                     }),
@@ -149,7 +146,6 @@ impl ZoneTable {
                         entry.holder = Holder::None;
                         effects.push(ZoneEffect {
                             zone_id: zone_id.clone(),
-                            deactivate: false,
                             enter_external: false,
                             exit_external: true,
                         });
@@ -164,7 +160,6 @@ impl ZoneTable {
     pub fn on_wire(&mut self, zone_id: &str, wire: Wire) -> ZoneEffect {
         let empty = || ZoneEffect {
             zone_id: zone_id.to_string(),
-            deactivate: false,
             enter_external: false,
             exit_external: false,
         };
@@ -174,12 +169,7 @@ impl ZoneTable {
         match wire {
             Wire::StreamStart => {
                 entry.holder = Holder::Sendspin;
-                ZoneEffect {
-                    zone_id: zone_id.to_string(),
-                    deactivate: false,
-                    enter_external: false,
-                    exit_external: false,
-                }
+                empty()
             }
             Wire::StreamEnd | Wire::StreamClear => {
                 if entry.holder == Holder::Sendspin {
@@ -217,26 +207,6 @@ pub fn sink_name(zone_id: &str) -> String {
 
 pub fn monitor_name(zone_id: &str) -> String {
     format!("zvucast-sendspin-{zone_id}-monitor")
-}
-
-fn escape_extended_regex(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '.' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | '[' | ']' | '\\' | '|' | '(' | ')' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Extended-regex argument for `pkill -f` when stopping a zone's `pw-loopback`.
-fn loopback_pkill_pattern(zone_id: &str) -> String {
-    let id = escape_extended_regex(zone_id);
-    format!("pw-loopback --name zvucast-sendspin-{id}( |$)")
 }
 
 pub fn friendly_name(zone_name: &str) -> String {
@@ -315,24 +285,6 @@ struct Slot {
     stop: Arc<AtomicBool>,
     wake: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
-}
-
-/// Слот остаётся, пока интерфейс тот же и в списке есть зона с тем же id и именем.
-/// `None` — активного интерфейса нет, объявление гасится.
-fn keep_announcement(
-    slot_zone: &str,
-    slot_name: &str,
-    slot_iface: &str,
-    zones: &[VirtualZone],
-    iface: Option<&str>,
-) -> bool {
-    let Some(iface) = iface else {
-        return false;
-    };
-    iface == slot_iface
-        && zones
-            .iter()
-            .any(|zone| zone.zone_id == slot_zone && zone.name == slot_name)
 }
 
 struct ZoneCtx {
@@ -465,7 +417,13 @@ impl Players {
             .slots
             .iter()
             .map(|slot| {
-                keep_announcement(&slot.zone_id, &slot.name, &slot.iface, zones, Some(iface))
+                crate::soloist::keep_announcement(
+                    &slot.zone_id,
+                    &slot.name,
+                    &slot.iface,
+                    zones,
+                    Some(iface),
+                )
             })
             .collect();
         let mut kept = Vec::new();
@@ -598,7 +556,7 @@ async fn run_zone(mut ctx: ZoneCtx) {
     let mut cable: Option<virtual_output::HeldSink> = None;
     loop {
         if ctx.stop.load(Ordering::Relaxed) {
-            kill_loopback(&ctx.zone_id, &mut cable);
+            cable.take();
             return;
         }
         match run_session(&mut ctx, &mut cable).await {
@@ -606,7 +564,7 @@ async fn run_zone(mut ctx: ZoneCtx) {
             SessionEnd::Retry(err) => {
                 tracing::warn!("sendspin {}: {err}", ctx.zone_id);
                 if sleep_stop(&ctx.stop, &ctx.wake, backoff).await {
-                    kill_loopback(&ctx.zone_id, &mut cable);
+                    cable.take();
                     return;
                 }
                 backoff = (backoff * 2).min(RETRY_MAX);
@@ -618,13 +576,13 @@ async fn run_zone(mut ctx: ZoneCtx) {
 async fn run_session(ctx: &mut ZoneCtx, cable: &mut Option<virtual_output::HeldSink>) -> SessionEnd {
     if let Err(err) = ensure_cable(&ctx.zone_id, cable, &ctx.stop, &ctx.wake).await {
         if ctx.stop.load(Ordering::Relaxed) {
-            kill_loopback(&ctx.zone_id, cable);
+            cable.take();
             return SessionEnd::Stopped;
         }
         return SessionEnd::Retry(err);
     }
     if ctx.stop.load(Ordering::Relaxed) {
-        kill_loopback(&ctx.zone_id, cable);
+        cable.take();
         return SessionEnd::Stopped;
     }
     if ctx.mdns.is_none() {
@@ -714,7 +672,7 @@ async fn shutdown_slot(
     cable: &mut Option<virtual_output::HeldSink>,
 ) {
     say_goodbye(manager, announcer, zone_id).await;
-    kill_loopback(zone_id, cable);
+    cable.take();
 }
 
 async fn say_goodbye(manager: &ConnectionManager, announcer: &mut Announcer, zone_id: &str) {
@@ -742,7 +700,7 @@ async fn cable_stopped(cable: &mut Option<virtual_output::HeldSink>, zone_id: &s
                 return format!("синк: {err}");
             }
             None => {
-                let still_up = match tokio::task::spawn_blocking(virtual_output::dump_text).await {
+                let still_up = match tokio::task::spawn_blocking(crate::pw::dump_text).await {
                     Ok(dump) => adopted_cable_still_up(dump.as_deref(), zone_id),
                     Err(_) => true,
                 };
@@ -1207,7 +1165,7 @@ fn iface_ipv4(iface: &str) -> Option<String> {
 }
 
 fn cable_is_up(zone_id: &str) -> bool {
-    virtual_output::dump_text()
+    crate::pw::dump_text()
         .ok()
         .is_some_and(|dump| should_advertise(&dump, zone_id))
 }
@@ -1234,13 +1192,8 @@ async fn ensure_cable(
     if cable_is_up(zone_id) {
         return Ok(());
     }
-    if let Some(old) = cable.take() {
-        drop(old);
-    }
+    cable.take();
     let sink = sink_name(zone_id);
-    let _ = Command::new("pkill")
-        .args(["-f", &loopback_pkill_pattern(zone_id)])
-        .status();
     let mut child = virtual_output::spawn_null_sink(&sink_props(zone_id))
         .map_err(|err| format!("синк не запустился: {err}"))?;
     let deadline = tokio::time::Instant::now() + CABLE_WAIT;
@@ -1267,15 +1220,6 @@ async fn ensure_cable(
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
-}
-
-fn kill_loopback(zone_id: &str, cable: &mut Option<virtual_output::HeldSink>) {
-    if let Some(child) = cable.take() {
-        drop(child);
-    }
-    let _ = Command::new("pkill")
-        .args(["-f", &loopback_pkill_pattern(zone_id)])
-        .status();
 }
 
 async fn wait_flag(stop: &AtomicBool, wake: &Notify) {
@@ -1311,27 +1255,6 @@ async fn sleep_stop(stop: &AtomicBool, wake: &Notify, total: Duration) -> bool {
 mod tests {
     use super::*;
 
-    mod keep_announcement_tests {
-        use super::*;
-
-        #[test]
-        fn announcement_restarts_when_the_iface_changes() {
-            let zones = [zproto::VirtualZone {
-                zone_id: "hall".into(),
-                name: "Зал".into(),
-            }];
-            assert!(keep_announcement("hall", "Зал", "eth0", &zones, Some("eth0")));
-            assert!(!keep_announcement(
-                "hall",
-                "Зал",
-                "eth0",
-                &zones,
-                Some("wlan0")
-            ));
-            assert!(!keep_announcement("hall", "Зал", "eth0", &zones, None));
-        }
-    }
-
     fn zone(id: &str, name: &str) -> VirtualZone {
         VirtualZone {
             zone_id: id.into(),
@@ -1339,10 +1262,9 @@ mod tests {
         }
     }
 
-    fn effect(id: &str, deactivate: bool, enter_external: bool, exit_external: bool) -> ZoneEffect {
+    fn effect(id: &str, enter_external: bool, exit_external: bool) -> ZoneEffect {
         ZoneEffect {
             zone_id: id.into(),
-            deactivate,
             enter_external,
             exit_external,
         }
@@ -1356,20 +1278,16 @@ mod tests {
     }
 
     #[test]
-    fn stream_start_while_spotify_is_active_does_not_deactivate_spotify() {
+    fn stream_start_while_spotify_is_active_leaves_external_flags_unset() {
         let mut table = ZoneTable::new();
         table.sync(&[zone("hall", "Зал"), zone("bed", "Спальня")]);
         let active = BTreeSet::from(["hall".to_string()]);
         let steps = table.set_spotify(&active);
-        assert_eq!(steps, vec![effect("hall", false, true, false)]);
+        assert_eq!(steps, vec![effect("hall", true, false)]);
         assert_eq!(table.holder("hall"), Holder::Spotify);
 
         let step = table.on_wire("hall", Wire::StreamStart);
-        assert!(
-            !step.deactivate,
-            "после старта флаг деактивации Spotify остаётся ложным"
-        );
-        assert_eq!(step, effect("hall", false, false, false));
+        assert_eq!(step, effect("hall", false, false));
         assert_eq!(table.holder("hall"), Holder::Sendspin, "держатель может помнить Sendspin");
         assert!(
             !step.enter_external && !step.exit_external,
@@ -1392,18 +1310,18 @@ mod tests {
         table.sync(&[zone("hall", "Зал")]);
         assert_eq!(
             table.on_wire("hall", Wire::StreamStart),
-            effect("hall", false, false, false)
+            effect("hall", false, false)
         );
         let steps = table.set_spotify(&BTreeSet::from(["hall".to_string()]));
-        assert_eq!(steps, vec![effect("hall", false, true, false)]);
+        assert_eq!(steps, vec![effect("hall", true, false)]);
         assert_eq!(table.holder("hall"), Holder::Spotify);
         assert_eq!(
             table.on_wire("hall", Wire::StreamEnd),
-            effect("hall", false, false, false)
+            effect("hall", false, false)
         );
         assert_eq!(
             table.on_wire("hall", Wire::StreamClear),
-            effect("hall", false, false, false)
+            effect("hall", false, false)
         );
         assert_eq!(table.holder("hall"), Holder::Spotify);
         assert_eq!(
@@ -1419,7 +1337,7 @@ mod tests {
         table.on_wire("hall", Wire::StreamStart);
         assert_eq!(
             table.on_wire("hall", Wire::StreamEnd),
-            effect("hall", false, false, false)
+            effect("hall", false, false)
         );
         assert_eq!(table.holder("hall"), Holder::None);
         assert_eq!(
@@ -1433,13 +1351,13 @@ mod tests {
     }
 
     #[test]
-    fn spotify_inactive_while_sendspin_owns_the_zone_is_only_the_deactivate_reply() {
+    fn spotify_inactive_while_sendspin_owns_the_zone_does_not_exit_external() {
         let mut table = ZoneTable::new();
         table.sync(&[zone("hall", "Зал")]);
         table.set_spotify(&BTreeSet::from(["hall".to_string()]));
         table.on_wire("hall", Wire::StreamStart);
         let steps = table.set_spotify(&BTreeSet::new());
-        assert_eq!(steps, vec![effect("hall", false, false, false)]);
+        assert_eq!(steps, vec![effect("hall", false, false)]);
         assert_eq!(table.holder("hall"), Holder::Sendspin);
         assert!(!steps[0].exit_external);
     }
@@ -1450,7 +1368,7 @@ mod tests {
         table.sync(&[zone("hall", "Зал")]);
         table.set_spotify(&BTreeSet::from(["hall".to_string()]));
         let steps = table.set_spotify(&BTreeSet::new());
-        assert_eq!(steps, vec![effect("hall", false, false, true)]);
+        assert_eq!(steps, vec![effect("hall", false, true)]);
         assert_eq!(table.holder("hall"), Holder::None);
         assert_eq!(
             table.source("hall", true).as_deref(),
@@ -1549,7 +1467,7 @@ mod tests {
         table.on_wire("hall", Wire::StreamStart);
         assert_eq!(
             table.on_wire("hall", Wire::Other),
-            effect("hall", false, false, false)
+            effect("hall", false, false)
         );
         assert_eq!(table.holder("hall"), Holder::Sendspin);
         assert!(!table.sync(&[zone("hall", "Гостиная")]));
@@ -1558,7 +1476,7 @@ mod tests {
         assert_eq!(table.holder("hall"), Holder::None);
         assert_eq!(
             table.on_wire("нет", Wire::StreamStart),
-            effect("нет", false, false, false)
+            effect("нет", false, false)
         );
     }
 
@@ -1588,34 +1506,6 @@ mod tests {
         assert!(!props.contains("lock-quantum"), "{props}");
         assert!(!props.contains("node.latency"), "{props}");
         assert!(!props.contains("priority.driver"), "{props}");
-    }
-
-    #[test]
-    fn loopback_pkill_pattern_does_not_match_a_longer_zone_id_prefix() {
-        let pattern = loopback_pkill_pattern("z1");
-        let own = "pw-loopback --name zvucast-sendspin-z1 ";
-        let other = "pw-loopback --name zvucast-sendspin-z10 --channels 2";
-        assert!(extended_regex_matches(&pattern, own));
-        assert!(!extended_regex_matches(&pattern, other));
-    }
-
-    fn extended_regex_matches(pattern: &str, haystack: &str) -> bool {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("grep")
-            .args(["-E", "-q", pattern])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("grep для проверки ERE");
-        child
-            .stdin
-            .take()
-            .expect("stdin grep")
-            .write_all(haystack.as_bytes())
-            .expect("запись в grep");
-        child.wait().expect("grep").success()
     }
 
     #[test]

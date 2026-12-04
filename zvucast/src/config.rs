@@ -17,8 +17,8 @@ pub struct PipelineCfg {
     pub port: u16,
 }
 
-impl PipelineCfg {
-    pub fn default_rx() -> Self {
+impl Default for PipelineCfg {
+    fn default() -> Self {
         Self {
             jb_ms: 2,
             rx_buffer_us: 5000,
@@ -29,17 +29,15 @@ impl PipelineCfg {
             port: PORT,
         }
     }
+}
+
+impl PipelineCfg {
+    pub fn default_rx() -> Self {
+        Self::default()
+    }
 
     pub fn default_tx() -> Self {
-        Self {
-            jb_ms: 2,
-            rx_buffer_us: 5000,
-            rx_latency_us: 1000,
-            tx_buffer_us: 10000,
-            tx_latency_us: 2500,
-            mcast_group: MCAST_GROUP.into(),
-            port: PORT,
-        }
+        Self::default()
     }
 }
 
@@ -94,8 +92,8 @@ pub fn load(path: &Path) -> anyhow::Result<AgentConfig> {
         let l = line.trim_start();
         if l.starts_with("role ") || l.starts_with("role=") || l.starts_with("alsa_device") {
             anyhow::bail!(
-                "старый формат конфига {path:?}: role = \"tx\" → roles = [\"tx\"], \
-                 alsa_device → capture_device (для tx) и/или playback_device (для rx); \
+                "старый формат конфига {path:?}: role = \"tx\" → roles = [\"tx\"] (или убрать), \
+                 удали alsa_device (устройства выбираются в веб-панели); \
                  ptp_priority опционален (дефолт 128)",
                 path = path
             );
@@ -269,7 +267,7 @@ port = 5004
         let msg = format!("{e:#}");
         assert!(msg.contains("старый формат"), "понятная ошибка миграции: {msg}");
         assert!(msg.contains("roles"), "подсказка про roles: {msg}");
-        assert!(msg.contains("capture_device"), "подсказка про capture_device: {msg}");
+        assert!(msg.contains("alsa_device"), "подсказка про alsa_device: {msg}");
     }
 
     #[test]

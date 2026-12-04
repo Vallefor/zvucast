@@ -33,7 +33,7 @@ use zproto::{
 use crate::agent::successor_marker_path;
 use crate::discovery::{self, CONTROLLER_PORT, DISCOVERY_PORT};
 use crate::uplink::ActiveLink;
-use crate::registry::{NodeView, Registry, RegistryError};
+use crate::registry::{HelloInfo, NodeView, Registry, RegistryError};
 use crate::update::{
     asset_url_ok, fetch_latest, update_body_ok, update_offer, update_order, Offer, Release, ReleaseCache,
 };
@@ -113,7 +113,7 @@ impl AppState {
         let store = StateStore::load(path);
         let mut reg = Registry::new();
         for (node_id, meta) in &store.state().nodes {
-            reg.set_meta(node_id, meta.display_name.clone(), meta.channel_map);
+            reg.set_meta(node_id, meta.display_name.clone());
         }
         let (state_version, _rx) = watch::channel(0u64);
         Self {
@@ -456,10 +456,8 @@ async fn list_nodes(State(st): State<AppState>) -> Json<Vec<NodeApi>> {
             (
                 v.node_id.clone(),
                 reg.capture_inputs(&v.node_id),
-                reg.capture_device_of(&v.node_id),
                 v.roles.contains(&Role::Tx),
                 reg.playback_outputs(&v.node_id),
-                reg.playback_device_of(&v.node_id),
                 v.roles.contains(&Role::Rx),
                 reg.supports_virtual_output(&v.node_id),
                 reg.setup_of(&v.node_id),
@@ -473,13 +471,13 @@ async fn list_nodes(State(st): State<AppState>) -> Json<Vec<NodeApi>> {
     let apis = views
         .into_iter()
         .zip(discovered)
-        .map(|(node, (_, found, cap, is_tx, outs, play, is_rx, supports, (reported, issues, soloist, command)))| {
+        .map(|(node, (_, found, is_tx, outs, is_rx, supports, (reported, issues, soloist, command)))| {
             let meta = state.nodes.get(&node.node_id);
             let dscp = meta.and_then(|m| m.dscp).unwrap_or(global);
             let prefs = meta.map(|m| m.inputs.as_slice()).unwrap_or(&[]);
             let inputs = if is_tx {
                 let found = if found.is_empty() {
-                    crate::inputs::fallback_inputs(cap.as_deref())
+                    crate::inputs::fallback_inputs()
                 } else {
                     found
                 };
@@ -490,7 +488,7 @@ async fn list_nodes(State(st): State<AppState>) -> Json<Vec<NodeApi>> {
             let out_prefs = meta.map(|m| m.outputs.as_slice()).unwrap_or(&[]);
             let outputs = if is_rx {
                 let outs = if outs.is_empty() {
-                    crate::inputs::fallback_outputs(play.as_deref())
+                    crate::inputs::fallback_outputs()
                 } else {
                     outs
                 };
@@ -865,17 +863,15 @@ mod updating_set {
 
     async fn register(st: &AppState, version: &str) -> mpsc::Receiver<CtlMsg> {
         let (tx, rx) = mpsc::channel(1);
-        st.reg.lock().await.hello(
-            "n1",
-            "n1",
-            vec![Role::Rx],
-            version.to_string(),
-            "aarch64".to_string(),
-            None,
-            None,
-            "192.0.2.10".into(),
+        st.reg.lock().await.hello(HelloInfo {
+            node_id: "n1".into(),
+            name: "n1".into(),
+            roles: vec![Role::Rx],
+            version: version.to_string(),
+            target: "aarch64".to_string(),
+            ip: "192.0.2.10".into(),
             tx,
-        );
+        });
         rx
     }
 
@@ -957,17 +953,15 @@ mod updating_set {
 
     async fn hello_node(st: &AppState, id: &str, ip: &str) -> mpsc::Receiver<CtlMsg> {
         let (tx, rx) = mpsc::channel(1);
-        st.reg.lock().await.hello(
-            id,
-            id,
-            vec![Role::Rx],
-            "0.1.0+dev".into(),
-            "aarch64".into(),
-            None,
-            None,
-            ip.into(),
+        st.reg.lock().await.hello(HelloInfo {
+            node_id: id.into(),
+            name: id.into(),
+            roles: vec![Role::Rx],
+            version: "0.1.0+dev".into(),
+            target: "aarch64".into(),
+            ip: ip.into(),
             tx,
-        );
+        });
         rx
     }
 
@@ -1303,23 +1297,6 @@ struct PatchZone {
     source_maps: Option<HashMap<String, HashMap<String, ChannelMap>>>,
 }
 
-fn trimmed_zone_source(src: ZoneSource) -> Option<ZoneSource> {
-    let id = src.node_id().trim();
-    if id.is_empty() {
-        return None;
-    }
-    if id == src.node_id() {
-        return Some(src);
-    }
-    Some(match src {
-        ZoneSource::Line(_) => ZoneSource::Line(id.to_string()),
-        ZoneSource::Feed { kind, .. } => ZoneSource::Feed {
-            kind,
-            node_id: id.to_string(),
-        },
-    })
-}
-
 /// Список источников. `sources` важнее одного `tx`. Пустой список — ошибка.
 /// Строка и `{kind:line}` — микрофон. Повтор ключа схлопывается, первый остаётся.
 fn resolve_sources(
@@ -1340,7 +1317,7 @@ fn resolve_sources(
     };
     let mut out: Vec<ZoneSource> = Vec::new();
     for src in raw {
-        let Some(src) = trimmed_zone_source(src) else {
+        let Some(src) = crate::state::trimmed_source(src) else {
             continue;
         };
         if out.iter().any(|got| got.key() == src.key()) {
@@ -1789,7 +1766,7 @@ async fn patch_node(
     let mut changed = false;
     if let Some(display_name) = b.display_name.clone() {
         meta.display_name = display_name.clone();
-        st.reg.lock().await.set_meta(&node_id, display_name, meta.channel_map);
+        st.reg.lock().await.set_meta(&node_id, display_name);
         changed = true;
     }
     if let Some(dscp) = b.dscp {
@@ -1883,11 +1860,6 @@ async fn patch_node(
     let held = st.silence_holds.lock().await.clone();
     {
         let mut reg = st.reg.lock().await;
-        if let Some(enabled) = b.virtual_output {
-            if reg.supports_virtual_output(&node_id) {
-                let _ = reg.send_cmd(&node_id, CtlMsg::SetVirtualOutput { enabled });
-            }
-        }
         if let Some((zones, soloist, sendspin, snap)) = zones_cmd {
             if reg.supports_virtual_output(&node_id) {
                 if let Some(zones) = zones {
@@ -2204,7 +2176,6 @@ pub fn spawn_endpoint_pusher(state: AppState) -> tokio::task::JoinHandle<()> {
                     zones.push(ZoneEndpoints {
                         zone_id: group.zone_id.clone(),
                         endpoints,
-                        source: None,
                     });
                 }
                 let dscp = dscp_of.get(tx_id).copied().unwrap_or(dscp_global);
@@ -2351,9 +2322,8 @@ pub fn spawn_endpoint_pusher(state: AppState) -> tokio::task::JoinHandle<()> {
                     continue;
                 }
                 let found = reg.playback_outputs(id);
-                let dev = reg.playback_device_of(id);
                 let found = if found.is_empty() {
-                    crate::inputs::fallback_outputs(dev.as_deref())
+                    crate::inputs::fallback_outputs()
                 } else {
                     found
                 };
@@ -2799,8 +2769,6 @@ fn push_capture_target(reg: &mut Registry, node_id: &str, prefs: &[crate::inputs
     let views = crate::inputs::merge_inputs(&found, prefs);
     let device_key = crate::inputs::capture_target(&views);
     let _ = reg.send_cmd(node_id, CtlMsg::SetCaptureTarget { device_key });
-    let zones: Vec<String> = crate::inputs::muted_zone_ids(&views).into_iter().collect();
-    let _ = reg.send_cmd(node_id, CtlMsg::SetMutedZones { zones });
 }
 
 fn push_playback_target(reg: &mut Registry, node_id: &str, prefs: &[crate::inputs::InputPref]) {
@@ -2814,7 +2782,7 @@ async fn handle_socket(socket: WebSocket, st: AppState, ip: String) {
     let (mut sink, mut stream) = socket.split();
 
     // Первый кадр обязан быть Hello — иначе закрываем соединение.
-    let (node_id, name, roles, version, target, capture_device, playback_device, inputs, outputs, supports_virtual_output, link, setup, soloist, soloist_command) = loop {
+    let (node_id, name, roles, version, target, inputs, outputs, supports_virtual_output, link, setup, soloist, soloist_command) = loop {
         match stream.next().await {
             Some(Ok(Message::Text(text))) => match serde_json::from_str::<AgentMsg>(&text) {
                 Ok(AgentMsg::Hello {
@@ -2823,8 +2791,6 @@ async fn handle_socket(socket: WebSocket, st: AppState, ip: String) {
                     roles,
                     version,
                     target,
-                    capture_device,
-                    playback_device,
                     inputs,
                     outputs,
                     supports_virtual_output,
@@ -2832,7 +2798,7 @@ async fn handle_socket(socket: WebSocket, st: AppState, ip: String) {
                     setup,
                     soloist,
                     soloist_command,
-                }) => break (node_id, name, roles, version, target, capture_device, playback_device, inputs, outputs, supports_virtual_output, link, setup, soloist, soloist_command),
+                }) => break (node_id, name, roles, version, target, inputs, outputs, supports_virtual_output, link, setup, soloist, soloist_command),
                 _ => {
                     tracing::warn!("ws: первое сообщение не Hello — закрываем");
                     return;
@@ -2854,18 +2820,26 @@ async fn handle_socket(socket: WebSocket, st: AppState, ip: String) {
     let my_tx = cmd_tx.clone();
     {
         let mut reg = st.reg.lock().await;
-        reg.hello(&node_id, &name, roles.clone(), version.clone(), target, capture_device.clone(), playback_device.clone(), ip, cmd_tx);
+        reg.hello(HelloInfo {
+            node_id: node_id.clone(),
+            name: name.clone(),
+            roles: roles.clone(),
+            version: version.clone(),
+            target,
+            ip,
+            tx: cmd_tx,
+        });
         let reported = setup.is_some();
         reg.set_setup(&node_id, reported, setup.unwrap_or_default(), soloist, soloist_command);
     }
     clear_updating_if_release(&st, &node_id, &version).await;
     let reported = if inputs.is_empty() && roles.contains(&Role::Tx) {
-        crate::inputs::fallback_inputs(capture_device.as_deref())
+        crate::inputs::fallback_inputs()
     } else {
         inputs
     };
     let reported_out = if outputs.is_empty() && roles.contains(&Role::Rx) {
-        crate::inputs::fallback_outputs(playback_device.as_deref())
+        crate::inputs::fallback_outputs()
     } else {
         outputs
     };
@@ -2900,12 +2874,11 @@ async fn handle_socket(socket: WebSocket, st: AppState, ip: String) {
     }
 
     if supports_virtual_output {
-        let (enabled, prefs, zones_cmd, soloist, sendspin, snap) = {
+        let (prefs, zones_cmd, soloist, sendspin, snap) = {
             let store = st.store.lock().await;
             let state = store.state();
             let meta = state.nodes.get(&node_id);
             (
-                meta.is_some_and(|n| n.virtual_output),
                 meta.map(|n| n.inputs.clone()).unwrap_or_default(),
                 virtual_zones_cmd(state, &node_id),
                 soloist_cmd(state, &node_id),
@@ -2915,7 +2888,6 @@ async fn handle_socket(socket: WebSocket, st: AppState, ip: String) {
         };
         let held = st.silence_holds.lock().await.clone();
         let mut reg = st.reg.lock().await;
-        let _ = reg.send_cmd(&node_id, CtlMsg::SetVirtualOutput { enabled });
         push_capture_target(&mut reg, &node_id, &prefs);
         let _ = reg.send_cmd(&node_id, zones_cmd);
         let _ = reg.send_cmd(&node_id, soloist);

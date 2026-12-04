@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 use zproto::{
-    CaptureChan, ChannelMap, CtlMsg, Endpoint, EventKind, FeedKind, PipelineState, Role, SetupIssue,
+    CaptureChan, CtlMsg, Endpoint, EventKind, FeedKind, PipelineState, Role, SetupIssue,
     SoloistState, Telemetry,
 };
 
@@ -14,13 +14,10 @@ pub struct NodeView {
     pub node_id: String,
     pub name: String,
     pub display_name: Option<String>,
-    pub channel_map: Option<ChannelMap>,
     pub roles: Vec<Role>,
     pub version: String,
     pub target: String,
     pub update_note: Option<String>,
-    pub capture_device: Option<String>,
-    pub playback_device: Option<String>,
     pub ip: String,
     pub online: bool,
     /// Канал сессии. None — агент его не сообщил.
@@ -28,6 +25,17 @@ pub struct NodeView {
     /// Два агента с одним node_id одновременно online с разных ip.
     pub dup: bool,
     pub telemetry: Option<Telemetry>,
+}
+
+/// Данные регистрации узла из Hello-кадра.
+pub struct HelloInfo {
+    pub node_id: String,
+    pub name: String,
+    pub roles: Vec<Role>,
+    pub version: String,
+    pub target: String,
+    pub ip: String,
+    pub tx: mpsc::Sender<CtlMsg>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +65,6 @@ impl std::error::Error for RegistryError {}
 struct NodeRec {
     name: String,
     roles: Vec<Role>,
-    capture_device: Option<String>,
-    playback_device: Option<String>,
     ip: String,
     link: Option<zproto::LinkKind>,
     version: String,
@@ -84,13 +90,12 @@ struct NodeRec {
     hello_seq: u64,
 }
 
-/// Мета узла (display_name, канальная матрица), заданная пользователем.
+/// Мета узла (display_name), заданная пользователем.
 /// Хранится отдельно от NodeRec: переживает re-hello (агент её не шлёт и
 /// затирать не должен) и ложится на узел, пока тот offline.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct NodeMeta {
     display_name: Option<String>,
-    channel_map: Option<ChannelMap>,
 }
 
 /// Реестр узлов контроллера: чистая логика, без сети. Online/offline по
@@ -150,47 +155,31 @@ impl Registry {
     /// `ip` — адрес peer'а WS-соединения (подставляет controller).
     /// `dup` выставляется, если узел с этим node_id уже online с другого ip
     /// (два агента с одним id одновременно); совпадение ip — обычный re-hello.
-    #[allow(clippy::too_many_arguments)]
-    pub fn hello(
-        &mut self,
-        node_id: &str,
-        name: &str,
-        roles: Vec<Role>,
-        version: String,
-        target: String,
-        capture_device: Option<String>,
-        playback_device: Option<String>,
-        ip: String,
-        tx: mpsc::Sender<CtlMsg>,
-    ) {
-        let dup = matches!(self.nodes.get(node_id), Some(rec) if rec.online && rec.ip != ip);
-        match self.nodes.get_mut(node_id) {
+    pub fn hello(&mut self, info: HelloInfo) {
+        let dup = matches!(self.nodes.get(&info.node_id), Some(rec) if rec.online && rec.ip != info.ip);
+        match self.nodes.get_mut(&info.node_id) {
             Some(rec) => {
-                rec.name = name.to_string();
-                rec.roles = roles;
-                rec.version = version;
-                rec.target = target;
-                rec.capture_device = capture_device;
-                rec.playback_device = playback_device;
-                rec.ip = ip;
+                rec.name = info.name;
+                rec.roles = info.roles;
+                rec.version = info.version;
+                rec.target = info.target;
+                rec.ip = info.ip;
                 rec.dup = dup;
                 rec.last_telem = None;
-                rec.tx = Some(tx);
+                rec.tx = Some(info.tx);
                 rec.online = true;
                 rec.hello_seq += 1;
             }
             None => {
                 self.nodes.insert(
-                    node_id.to_string(),
+                    info.node_id,
                     NodeRec {
-                        name: name.to_string(),
-                        roles,
-                        capture_device,
-                        playback_device,
-                        ip,
+                        name: info.name,
+                        roles: info.roles,
+                        ip: info.ip,
                         link: None,
-                        version,
-                        target,
+                        version: info.version,
+                        target: info.target,
                         update_note: None,
                         reported: false,
                         issues: Vec::new(),
@@ -199,7 +188,7 @@ impl Registry {
                         dup,
                         last_telem: None,
                         last_event: None,
-                        tx: Some(tx),
+                        tx: Some(info.tx),
                         online: true,
                         inputs: Vec::new(),
                         outputs: Vec::new(),
@@ -244,18 +233,9 @@ impl Registry {
         }
     }
 
-    /// Задать мету узла (display_name и/или канальную матрицу). Полное
-    /// замещение: None в аргументе стирает поле. Узел может быть offline или
-    /// вообще ещё не подключёнся — мета лежит в отдельной мапе и мёржится в
-    /// NodeView при `list()`. Версию реестра не бампит: на состав эндпоинтов
-    /// и пуши tx-узлам мета не влияет, дашборд получит её с ближайшим поллом.
-    pub fn set_meta(
-        &mut self,
-        node_id: &str,
-        display_name: Option<String>,
-        channel_map: Option<ChannelMap>,
-    ) {
-        self.meta.insert(node_id.to_string(), NodeMeta { display_name, channel_map });
+    /// Задать отображаемое имя узла. None стирает поле.
+    pub fn set_meta(&mut self, node_id: &str, display_name: Option<String>) {
+        self.meta.insert(node_id.to_string(), NodeMeta { display_name });
     }
 
     /// Каналы захвата с последнего hello. Пусто, пока агент их не прислал.
@@ -269,10 +249,6 @@ impl Registry {
         self.nodes.get(node_id).map(|r| r.inputs.clone()).unwrap_or_default()
     }
 
-    pub fn capture_device_of(&self, node_id: &str) -> Option<String> {
-        self.nodes.get(node_id).and_then(|r| r.capture_device.clone())
-    }
-
     pub fn set_playback_outputs(&mut self, node_id: &str, outputs: Vec<CaptureChan>) {
         if let Some(rec) = self.nodes.get_mut(node_id) {
             rec.outputs = outputs;
@@ -281,10 +257,6 @@ impl Registry {
 
     pub fn playback_outputs(&self, node_id: &str) -> Vec<CaptureChan> {
         self.nodes.get(node_id).map(|r| r.outputs.clone()).unwrap_or_default()
-    }
-
-    pub fn playback_device_of(&self, node_id: &str) -> Option<String> {
-        self.nodes.get(node_id).and_then(|r| r.playback_device.clone())
     }
 
     /// Канал, с которого узел держит сессию. None — агент поле не прислал.
@@ -407,13 +379,10 @@ impl Registry {
                     node_id: node_id.clone(),
                     name: rec.name.clone(),
                     display_name: meta.and_then(|m| m.display_name.clone()),
-                    channel_map: meta.and_then(|m| m.channel_map),
                     roles: rec.roles.clone(),
                     version: rec.version.clone(),
                     target: rec.target.clone(),
                     update_note: rec.update_note.clone(),
-                    capture_device: rec.capture_device.clone(),
-                    playback_device: rec.playback_device.clone(),
                     ip: rec.ip.clone(),
                     online: rec.online,
                     link: rec.link,
@@ -423,28 +392,6 @@ impl Registry {
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.node_id.cmp(&b.node_id)));
-        out
-    }
-
-    /// Эндпоинты (ip:5004) online-приёмников — узлов, у которых roles
-    /// содержит Rx, — то, что контроллер рассылает передатчикам через
-    /// CtlMsg::SetEndpoints. Два rx на одном IP
-    /// (например, rx на хосте контроллера, 127.0.0.1) дают один Endpoint —
-    /// иначе tx собрал бы двойные ветки queue→udpsink. Сортировка по
-    /// (ip, port) даёт детерминированный порядок для сравнения наборов:
-    /// перестановка равных ключей не меняет результат, спурных пересборок нет.
-    pub fn rx_endpoints(&self) -> Vec<Endpoint> {
-        let mut out: Vec<Endpoint> = self
-            .nodes
-            .values()
-            .filter(|rec| rec.online && rec.roles.contains(&Role::Rx))
-            .map(|rec| Endpoint {
-                ip: rec.ip.clone(),
-                port: 5004,
-            })
-            .collect();
-        out.sort_by(|a, b| a.ip.cmp(&b.ip).then_with(|| a.port.cmp(&b.port)));
-        out.dedup_by(|a, b| a.ip == b.ip && a.port == b.port);
         out
     }
 
@@ -459,23 +406,6 @@ impl Registry {
             mpsc::error::TrySendError::Full(_) => RegistryError::Full,
             mpsc::error::TrySendError::Closed(_) => RegistryError::Closed,
         })
-    }
-
-    /// Рассылка всем online-узлам, чьи roles содержат `role` (try_send, не
-    /// async). Offline/Closed/Full игнорируются — узел просто пропускается
-    /// (пушер не «падает» из-за одного мёртвого канала; offline-переход на
-    /// Closed делает ws-хендлер). Возвращает имена узлов, куда команда дошла
-    /// (отсортированы).
-    pub fn send_to_role(&self, role: Role, msg: CtlMsg) -> Vec<String> {
-        let mut sent: Vec<String> = self
-            .nodes
-            .values()
-            .filter(|rec| rec.online && rec.roles.contains(&role))
-            .filter_map(|rec| rec.tx.as_ref().map(|tx| (rec, tx)))
-            .filter_map(|(rec, tx)| tx.try_send(msg.clone()).ok().map(|_| rec.name.clone()))
-            .collect();
-        sent.sort();
-        sent
     }
 
     /// node_id узлов, отсортированные (ключи реестра; `broadcast` шлёт по ним).
@@ -555,7 +485,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zproto::{ChanSel, FeedKind, FeedLevel, PipelineState, RoleRx, RoleTx, SetupIssue, SoloistState};
+    use zproto::{FeedKind, FeedLevel, PipelineState, RoleRx, RoleTx, SetupIssue, SoloistState};
 
     fn telem() -> Telemetry {
         Telemetry {
@@ -574,19 +504,36 @@ mod tests {
         Instant::now() + Duration::from_secs(secs)
     }
 
+    fn make_hello(
+        node_id: &str,
+        name: &str,
+        roles: Vec<Role>,
+        version: &str,
+        target: &str,
+        ip: &str,
+        tx: mpsc::Sender<CtlMsg>,
+    ) -> HelloInfo {
+        HelloInfo {
+            node_id: node_id.into(),
+            name: name.into(),
+            roles,
+            version: version.into(),
+            target: target.into(),
+            ip: ip.into(),
+            tx,
+        }
+    }
+
     fn hello(r: &mut Registry, name: &str) {
         let (tx, _rx) = mpsc::channel(1);
-        r.hello(&format!("id-{name}"), name, vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.1".into(), tx);
+        r.hello(make_hello(&format!("id-{name}"), name, vec![Role::Rx], "0.1", "", "192.0.2.1", tx));
     }
 
     #[test]
     fn list_shows_version_target_and_note() {
         let mut r = Registry::new();
         let (tx, _rx) = mpsc::channel(1);
-        r.hello(
-            "n1", "pi", vec![Role::Rx], "0.1.0+dev".into(), "aarch64".into(),
-            None, None, "192.0.2.10".into(), tx,
-        );
+        r.hello(make_hello("n1", "pi", vec![Role::Rx], "0.1.0+dev", "aarch64", "192.0.2.10", tx));
         r.set_update_note("n1", Some("rolled_back".into()));
         let v = r.list().into_iter().find(|n| n.node_id == "n1").unwrap();
         assert_eq!(v.version, "0.1.0+dev");
@@ -609,7 +556,7 @@ mod tests {
     fn lifecycle() {
         let (tx, _rx) = mpsc::channel(1);
         let mut r = Registry::new();
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx);
+        r.hello(make_hello("id-opi", "opi", vec![Role::Rx], "0.1", "", "192.0.2.36", tx));
         assert_eq!(r.list()[0].name, "opi");
         assert!(r.list()[0].online);
         r.telemetry("id-opi", telem());
@@ -625,8 +572,8 @@ mod tests {
         let (tx1, _rx1) = mpsc::channel(1);
         let (tx2, mut rx2) = mpsc::channel(1);
         let mut r = Registry::new();
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx1);
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.2".into(), String::new(), None, None, "192.0.2.36".into(), tx2);
+        r.hello(make_hello("id-opi", "opi", vec![Role::Rx], "0.1", "", "192.0.2.36", tx1));
+        r.hello(make_hello("id-opi", "opi", vec![Role::Rx], "0.2", "", "192.0.2.36", tx2));
         assert!(r.list()[0].online);
         r.send_cmd("id-opi", CtlMsg::Start).unwrap();
         assert!(matches!(rx2.try_recv(), Ok(CtlMsg::Start)));
@@ -649,7 +596,7 @@ mod tests {
     fn sweep_keeps_fresh_online() {
         let (tx, _rx) = mpsc::channel(1);
         let mut r = Registry::new();
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx);
+        r.hello(make_hello("id-opi", "opi", vec![Role::Rx], "0.1", "", "192.0.2.36", tx));
         r.telemetry("id-opi", telem());
         r.sweep(now_plus(3), Duration::from_secs(5));
         assert!(r.list()[0].online, "свежая телеметрия — online");
@@ -660,7 +607,7 @@ mod tests {
     fn send_to_closed_channel_is_closed_error() {
         let (tx, rx) = mpsc::channel(1);
         let mut r = Registry::new();
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx);
+        r.hello(make_hello("id-opi", "opi", vec![Role::Rx], "0.1", "", "192.0.2.36", tx));
         drop(rx);
         assert!(matches!(r.send_cmd("id-opi", CtlMsg::Stop), Err(RegistryError::Closed)));
     }
@@ -670,10 +617,10 @@ mod tests {
         let (tx1, _rx1) = mpsc::channel(1);
         let (tx2, _rx2) = mpsc::channel(1);
         let mut r = Registry::new();
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx1.clone());
+        r.hello(make_hello("id-opi", "opi", vec![Role::Rx], "0.1", "", "192.0.2.36", tx1.clone()));
         assert!(r.is_current_tx("id-opi", &tx1));
         assert!(!r.is_current_tx("id-opi", &tx2));
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.2".into(), String::new(), None, None, "192.0.2.36".into(), tx2.clone());
+        r.hello(make_hello("id-opi", "opi", vec![Role::Rx], "0.2", "", "192.0.2.36", tx2.clone()));
         assert!(!r.is_current_tx("id-opi", &tx1), "после re-hello старый канал не текущий");
         assert!(r.is_current_tx("id-opi", &tx2));
         assert!(!r.is_current_tx("ghost", &tx1));
@@ -694,7 +641,6 @@ mod tests {
         hello(&mut r, "c-node");
         hello(&mut r, "a-node");
         hello(&mut r, "b-node");
-        // list() сортирует по имени, names() отдаёт ключи (node_id).
         let names: Vec<String> = r.list().into_iter().map(|v| v.name).collect();
         assert_eq!(names, vec!["a-node", "b-node", "c-node"]);
         assert_eq!(r.names(), vec!["id-a-node", "id-b-node", "id-c-node"]);
@@ -708,119 +654,15 @@ mod tests {
     }
 
     #[test]
-    fn endpoints_only_online_rx() {
-        let mut r = Registry::new();
-        let (tx1, _r1) = mpsc::channel(1);
-        let (tx2, _r2) = mpsc::channel(1);
-        let (tx3, _r3) = mpsc::channel(1);
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx1);
-        r.hello("id-pi4", "pi4", vec![Role::Tx], "0.1".into(), String::new(), None, None, "192.0.2.204".into(), tx2);
-        r.hello("id-rx2", "rx2", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.99".into(), tx3);
-        r.mark_offline("id-rx2");
-        let eps = r.rx_endpoints();
-        assert_eq!(eps, vec![Endpoint { ip: "192.0.2.36".into(), port: 5004 }]);
-    }
-
-    #[test]
-    fn endpoints_recomputed_on_online_change() {
-        let mut r = Registry::new();
-        let (tx1, _r1) = mpsc::channel(1);
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx1);
-        assert_eq!(
-            r.rx_endpoints(),
-            vec![Endpoint { ip: "192.0.2.36".into(), port: 5004 }]
-        );
-        r.mark_offline("id-opi");
-        assert!(r.rx_endpoints().is_empty());
-        let (tx2, _r2) = mpsc::channel(1);
-        r.hello("id-opi", "opi", vec![Role::Rx], "0.1".into(), String::new(), None, None, "192.0.2.36".into(), tx2);
-        assert_eq!(
-            r.rx_endpoints(),
-            vec![Endpoint { ip: "192.0.2.36".into(), port: 5004 }]
-        );
-    }
-
-    /// Ревью: два rx на одном IP (план разрешает rx на хосте контроллера,
-    /// 127.0.0.1) дают один Endpoint — иначе tx собрал бы двойные ветки
-    /// queue→udpsink. Порядок детерминирован (ip, затем port) и не зависит
-    /// от порядка регистрации (HashMap).
-    #[test]
-    fn endpoints_dedup_same_ip_stable_order() {
-        let mk = |registrations: &[(&str, &str)]| {
-            let mut r = Registry::new();
-            for (name, ip) in registrations {
-                let (tx, _rx) = mpsc::channel(1);
-                r.hello(&format!("id-{name}"), name, vec![Role::Rx], "0.1".into(), String::new(), None, None, (*ip).into(), tx);
-            }
-            r.rx_endpoints()
-        };
-        let want = vec![
-            Endpoint { ip: "10.0.0.2".into(), port: 5004 },
-            Endpoint { ip: "127.0.0.1".into(), port: 5004 },
-        ];
-        let a = mk(&[("rx-b", "127.0.0.1"), ("rx-a", "127.0.0.1"), ("rx-c", "10.0.0.2")]);
-        let b = mk(&[("rx-c", "10.0.0.2"), ("rx-a", "127.0.0.1"), ("rx-b", "127.0.0.1")]);
-        assert_eq!(a, want, "дубли по (ip, port) свёрнуты, порядок — по ip");
-        assert_eq!(b, want, "порядок регистрации не влияет на результат");
-    }
-
-    #[test]
-    fn send_to_role_only_online_matching_role() {
-        let mut r = Registry::new();
-        let (tx1, mut rx1) = mpsc::channel(8);
-        let (tx2, _rx2) = mpsc::channel(8);
-        let (tx3, mut rx3) = mpsc::channel(8);
-        r.hello("id-t1", "t1", vec![Role::Tx], "0.1".into(), String::new(), None, None, "10.0.0.1".into(), tx1);
-        r.hello("id-t2", "t2", vec![Role::Tx], "0.1".into(), String::new(), None, None, "10.0.0.2".into(), tx2);
-        r.hello("id-r1", "r1", vec![Role::Rx], "0.1".into(), String::new(), None, None, "10.0.0.3".into(), tx3);
-        r.mark_offline("id-t2");
-        let sent = r.send_to_role(Role::Tx, CtlMsg::Start);
-        assert_eq!(sent, vec!["t1".to_string()]);
-        assert!(matches!(rx1.try_recv(), Ok(CtlMsg::Start)));
-        assert!(matches!(rx3.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-    }
-
-    #[test]
-    fn send_to_role_ignores_closed_channel() {
-        let mut r = Registry::new();
-        let (tx1, rx1) = mpsc::channel(1);
-        r.hello("id-t1", "t1", vec![Role::Tx], "0.1".into(), String::new(), None, None, "10.0.0.1".into(), tx1);
-        drop(rx1);
-        // Закрытый канал — узел пропускается, паники/ошибки нет, имена не вернулись.
-        assert!(r.send_to_role(Role::Tx, CtlMsg::Start).is_empty());
-    }
-
-    /// Узел-комбайн [tx, rx]: и эндпоинт для передатчиков, и получатель пуша.
-    #[test]
-    fn mixed_node_is_endpoint_and_push_target() {
-        let mut r = Registry::new();
-        let (tx, mut rx) = mpsc::channel(8);
-        r.hello("id-pc", "pc", vec![Role::Tx, Role::Rx], "0.1".into(), String::new(), None, None, "10.0.0.7".into(), tx);
-        assert_eq!(
-            r.rx_endpoints(),
-            vec![Endpoint { ip: "10.0.0.7".into(), port: 5004 }],
-            "rx-половина комбайна — эндпоинт"
-        );
-        let sent = r.send_to_role(Role::Tx, CtlMsg::Start);
-        assert_eq!(sent, vec!["pc".to_string()], "tx-половина комбайна — получатель пуша");
-        assert!(matches!(rx.try_recv(), Ok(CtlMsg::Start)));
-    }
-
-    /// Re-hello с другим набором ролей обновляет запись (состав ролей узла
-    /// мог измениться при смене конфига).
-    #[test]
     fn rehello_updates_roles() {
         let mut r = Registry::new();
         let (tx1, _r1) = mpsc::channel(1);
-        r.hello("id-pc", "pc", vec![Role::Rx], "0.1".into(), String::new(), None, None, "10.0.0.7".into(), tx1);
-        assert_eq!(r.rx_endpoints().len(), 1);
-        assert!(r.send_to_role(Role::Tx, CtlMsg::Start).is_empty(), "пока нет tx — пуш некому");
-        let (tx2, mut rx2) = mpsc::channel(8);
-        r.hello("id-pc", "pc", vec![Role::Tx, Role::Rx], "0.2".into(), String::new(), Some("cap".into()), Some("play".into()), "10.0.0.7".into(), tx2);
+        r.hello(make_hello("id-pc", "pc", vec![Role::Rx], "0.1", "", "10.0.0.7", tx1));
+        assert!(r.online_tx().is_empty());
+        let (tx2, _rx2) = mpsc::channel(8);
+        r.hello(make_hello("id-pc", "pc", vec![Role::Tx, Role::Rx], "0.2", "", "10.0.0.7", tx2));
         assert_eq!(r.list()[0].roles, vec![Role::Tx, Role::Rx]);
-        assert_eq!(r.list()[0].capture_device.as_deref(), Some("cap"));
-        assert_eq!(r.send_to_role(Role::Tx, CtlMsg::Start), vec!["pc".to_string()]);
-        assert!(matches!(rx2.try_recv(), Ok(CtlMsg::Start)));
+        assert_eq!(r.online_tx(), vec!["id-pc".to_string()]);
     }
 
     #[tokio::test]
@@ -854,9 +696,9 @@ mod tests {
     fn rehello_same_node_id_keeps_single_entry() {
         let mut r = Registry::new();
         let (tx1, _rx1) = mpsc::channel(1);
-        r.hello("id-1", "old-name", vec![Role::Rx], "v1".into(), String::new(), None, None, "1.1.1.1".into(), tx1);
+        r.hello(make_hello("id-1", "old-name", vec![Role::Rx], "v1", "", "1.1.1.1", tx1));
         let (tx2, _rx2) = mpsc::channel(1);
-        r.hello("id-1", "new-name", vec![Role::Rx], "v1".into(), String::new(), None, None, "2.2.2.2".into(), tx2);
+        r.hello(make_hello("id-1", "new-name", vec![Role::Rx], "v1", "", "2.2.2.2", tx2));
         assert_eq!(r.list().len(), 1);
         assert_eq!(r.list()[0].name, "new-name");
         assert_eq!(r.list()[0].ip, "2.2.2.2");
@@ -866,94 +708,83 @@ mod tests {
     fn meta_is_exposed_in_view() {
         let mut r = Registry::new();
         let (tx, _rx) = mpsc::channel(1);
-        r.hello("id-1", "opi", vec![Role::Rx], "v1".into(), String::new(), None, None, "1.1.1.1".into(), tx);
-        r.set_meta("id-1", Some("Кухня".into()),
-                   Some(ChannelMap { out_l: Some(ChanSel::L), out_r: None }));
+        r.hello(make_hello("id-1", "opi", vec![Role::Rx], "v1", "", "1.1.1.1", tx));
+        r.set_meta("id-1", Some("Кухня".into()));
         let v = &r.list()[0];
         assert_eq!(v.display_name.as_deref(), Some("Кухня"));
-        assert_eq!(v.channel_map.unwrap().out_r, None);
     }
 
     #[test]
     fn duplicate_node_id_is_flagged() {
         let mut r = Registry::new();
         let (tx1, _rx1) = mpsc::channel(1);
-        r.hello("id-1", "a", vec![Role::Rx], "v".into(), String::new(), None, None, "1.1.1.1".into(), tx1);
+        r.hello(make_hello("id-1", "a", vec![Role::Rx], "v", "", "1.1.1.1", tx1));
         let (tx2, _rx2) = mpsc::channel(1);
-        r.hello("id-1", "b", vec![Role::Rx], "v".into(), String::new(), None, None, "2.2.2.2".into(), tx2);
+        r.hello(make_hello("id-1", "b", vec![Role::Rx], "v", "", "2.2.2.2", tx2));
         assert!(r.list()[0].dup, "второй online-узел с тем же id и другим ip — дубликат");
     }
 
-    /// Мета лежит в отдельной мапе: set_meta для ещё не подключившегося
-    /// (offline) узла не теряется и мёржится в NodeView при hello.
     #[test]
     fn meta_for_offline_node_merged_on_hello() {
         let mut r = Registry::new();
-        r.set_meta("id-1", Some("Кухня".into()), None);
+        r.set_meta("id-1", Some("Кухня".into()));
         let (tx, _rx) = mpsc::channel(1);
-        r.hello("id-1", "opi", vec![Role::Rx], "v1".into(), String::new(), None, None, "1.1.1.1".into(), tx);
+        r.hello(make_hello("id-1", "opi", vec![Role::Rx], "v1", "", "1.1.1.1", tx));
         let v = &r.list()[0];
         assert_eq!(v.display_name.as_deref(), Some("Кухня"));
-        assert!(v.channel_map.is_none());
     }
 
-    /// Re-hello агента не затирает мету: агент её не шлёт, она — данные
-    /// контроллера (пользовательская настройка зоны).
     #[test]
     fn rehello_preserves_meta() {
         let mut r = Registry::new();
         let (tx1, _rx1) = mpsc::channel(1);
-        r.hello("id-1", "opi", vec![Role::Rx], "v1".into(), String::new(), None, None, "1.1.1.1".into(), tx1);
-        r.set_meta("id-1", Some("Кухня".into()), None);
+        r.hello(make_hello("id-1", "opi", vec![Role::Rx], "v1", "", "1.1.1.1", tx1));
+        r.set_meta("id-1", Some("Кухня".into()));
         let (tx2, _rx2) = mpsc::channel(1);
-        r.hello("id-1", "opi", vec![Role::Rx], "v1".into(), String::new(), None, None, "1.1.1.1".into(), tx2);
+        r.hello(make_hello("id-1", "opi", vec![Role::Rx], "v1", "", "1.1.1.1", tx2));
         assert_eq!(r.list()[0].display_name.as_deref(), Some("Кухня"));
     }
 
-    /// Re-hello с тем ip, что сейчас в записи, — не дубликат: dup сбрасывается.
     #[test]
     fn same_ip_rehello_clears_dup() {
         let mut r = Registry::new();
         let (tx1, _rx1) = mpsc::channel(1);
-        r.hello("id-1", "a", vec![Role::Rx], "v".into(), String::new(), None, None, "1.1.1.1".into(), tx1);
+        r.hello(make_hello("id-1", "a", vec![Role::Rx], "v", "", "1.1.1.1", tx1));
         let (tx2, _rx2) = mpsc::channel(1);
-        r.hello("id-1", "b", vec![Role::Rx], "v".into(), String::new(), None, None, "2.2.2.2".into(), tx2);
+        r.hello(make_hello("id-1", "b", vec![Role::Rx], "v", "", "2.2.2.2", tx2));
         assert!(r.list()[0].dup);
         let (tx3, _rx3) = mpsc::channel(1);
-        r.hello("id-1", "b", vec![Role::Rx], "v".into(), String::new(), None, None, "2.2.2.2".into(), tx3);
+        r.hello(make_hello("id-1", "b", vec![Role::Rx], "v", "", "2.2.2.2", tx3));
         assert!(!r.list()[0].dup, "re-hello с совпадающим ip — обычное переподключение");
     }
 
-    /// resolve: сначала node_id, потом имя; неизвестное — None.
     #[test]
     fn resolve_by_node_id_then_name() {
         let mut r = Registry::new();
         let (tx, _rx) = mpsc::channel(1);
-        r.hello("id-x", "pretty", vec![Role::Rx], "v".into(), String::new(), None, None, "1.1.1.1".into(), tx);
+        r.hello(make_hello("id-x", "pretty", vec![Role::Rx], "v", "", "1.1.1.1", tx));
         assert_eq!(r.resolve("id-x").as_deref(), Some("id-x"), "node_id резолвится сразу");
         assert_eq!(r.resolve("pretty").as_deref(), Some("id-x"), "имя — алиас к node_id");
         assert!(r.resolve("ghost").is_none());
     }
 
-    /// roles_of: роли с последнего hello, включая offline-узел; неизвестный — None.
     #[test]
     fn roles_of_known_including_offline() {
         let mut r = Registry::new();
         let (tx, _rx) = mpsc::channel(1);
-        r.hello("id-t", "t", vec![Role::Tx], "v".into(), String::new(), None, None, "1.1.1.1".into(), tx);
+        r.hello(make_hello("id-t", "t", vec![Role::Tx], "v", "", "1.1.1.1", tx));
         assert_eq!(r.roles_of("id-t"), Some(vec![Role::Tx]));
         r.mark_offline("id-t");
         assert_eq!(r.roles_of("id-t"), Some(vec![Role::Tx]), "offline не стирает роли");
         assert_eq!(r.roles_of("ghost"), None);
     }
 
-    /// online_tx — только online с ролью Tx; rx_endpoint — только online Rx.
     #[test]
     fn online_tx_and_rx_endpoint() {
         let mut r = Registry::new();
         let mk = |r: &mut Registry, id: &str, roles: Vec<Role>, ip: &str| {
             let (tx, _rx) = mpsc::channel(1);
-            r.hello(id, id, roles, "v".into(), String::new(), None, None, ip.into(), tx);
+            r.hello(make_hello(id, id, roles, "v", "", ip, tx));
         };
         mk(&mut r, "id-tx-on", vec![Role::Tx], "10.0.0.1");
         mk(&mut r, "id-tx-off", vec![Role::Tx], "10.0.0.2");
@@ -978,16 +809,14 @@ mod tests {
         assert!(r.rx_endpoint("ghost").is_none());
     }
 
-    /// hello_seq: первое hello = 1, re-hello инкрементит — пушер по снапшотам
-    /// видит факт переподключения даже внутри окна дебаунса.
     #[test]
     fn hello_seq_increments_per_hello() {
         let mut r = Registry::new();
         let (t1, _r1) = mpsc::channel(1);
-        r.hello("id-1", "a", vec![Role::Tx], "v".into(), String::new(), None, None, "1.1.1.1".into(), t1);
+        r.hello(make_hello("id-1", "a", vec![Role::Tx], "v", "", "1.1.1.1", t1));
         assert_eq!(r.hello_seqs()["id-1"], 1);
         let (t2, _r2) = mpsc::channel(1);
-        r.hello("id-1", "a", vec![Role::Tx], "v".into(), String::new(), None, None, "1.1.1.1".into(), t2);
+        r.hello(make_hello("id-1", "a", vec![Role::Tx], "v", "", "1.1.1.1", t2));
         assert_eq!(r.hello_seqs()["id-1"], 2, "re-hello инкрементит счётчик");
         assert_eq!(r.hello_seqs().len(), 1);
     }
@@ -996,7 +825,7 @@ mod tests {
     fn setup_survives_offline_and_unknown_node_is_empty() {
         let mut r = Registry::new();
         let (tx, _rx) = mpsc::channel(1);
-        r.hello("id", "pc", vec![], "0.1.0".into(), String::new(), None, None, "192.0.2.10".into(), tx);
+        r.hello(make_hello("id", "pc", vec![], "0.1.0", "", "192.0.2.10", tx));
         r.set_setup(
             "id",
             true,
@@ -1014,15 +843,11 @@ mod tests {
         assert_eq!(r.setup_of("missing"), (false, vec![], SoloistState::Unknown, String::new()));
     }
 
-    /// tx RMS и RMS вида одной телеметрии не смешиваются. Чужая зона — None.
     #[test]
     fn feed_sample_reads_its_zone_and_misses_another() {
         let mut r = Registry::new();
         let (tx, _rx) = mpsc::channel(1);
-        r.hello(
-            "pc", "pc", vec![Role::Tx], "0.1".into(), String::new(),
-            None, None, "192.0.2.10".into(), tx,
-        );
+        r.hello(make_hello("pc", "pc", vec![Role::Tx], "0.1", "", "192.0.2.10", tx));
         r.telemetry(
             "pc",
             Telemetry {

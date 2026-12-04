@@ -17,7 +17,7 @@
 //! к живому мастеру (флаг `ws_connected`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -142,7 +142,7 @@ pub async fn run(cfg: AgentConfig, node_id: String, version: String) -> Result<(
         let found = crate::inputs::discover_capture_channels();
         tracing::info!(n = found.len(), "устройства захвата");
         if found.is_empty() {
-            crate::inputs::fallback_inputs(None)
+            crate::inputs::fallback_inputs()
         } else {
             found
         }
@@ -153,7 +153,7 @@ pub async fn run(cfg: AgentConfig, node_id: String, version: String) -> Result<(
         let found = crate::inputs::discover_playback_channels();
         tracing::info!(n = found.len(), "устройства воспроизведения");
         if found.is_empty() {
-            crate::inputs::fallback_outputs(None)
+            crate::inputs::fallback_outputs()
         } else {
             found
         }
@@ -212,30 +212,34 @@ pub async fn run(cfg: AgentConfig, node_id: String, version: String) -> Result<(
         roles.contains(&Role::Tx) && cfg.playback_backend == crate::config::Backend::PipeWire;
     let pending_finished = take_apply_result(Path::new(APPLY_STATUS_PATH));
     let (setup_tx, setup_rx) = watch::channel(crate::setup::SetupSnapshot::pending());
-    // Осмотр раз в минуту форкает gst-inspect и systemctl и дырявит воспроизведение.
-    // Отправитель остаётся жив: иначе watch::changed сразу Err и select крутится без паузы.
+    // Одноразовый осмотр при старте агента (до запуска звука): без минутного
+    // цикла не форкает gst-inspect/systemctl во время воспроизведения и сразу
+    // даёт контроллеру актуальную сводку готовности без 5с ожидания.
     tokio::spawn(async move {
-        let _hold = setup_tx;
-        std::future::pending::<()>().await;
+        if let Ok(snap) =
+            tokio::task::spawn_blocking(|| crate::setup::inspect(&crate::setup::SystemHost)).await
+        {
+            let _ = setup_tx.send(snap);
+        }
     });
-    ws_client::run(
+    ws_client::run(ws_client::WsClientParams {
         cfg,
-        ws_client::Discovery::default(),
-        &node_id,
+        discovery: ws_client::Discovery::default(),
+        node_id,
         version,
         roles,
         inputs,
         outputs,
         supports_virtual_output,
-        telem_rx,
+        telem: telem_rx,
         ptp_offset,
         ws_connected,
-        cmd_tx,
-        events_rx,
+        cmds: cmd_tx,
+        events: events_rx,
         uplink,
-        setup_rx,
+        setup: setup_rx,
         pending_finished,
-    )
+    })
     .await
 }
 
@@ -513,98 +517,6 @@ struct Transport {
     dscp: u8,
 }
 
-/// Источник, который таблица помнит. В RTP микрофона не копируется.
-fn effective_zone_source(
-    zone_id: &str,
-    linked: bool,
-    table: &crate::sendspin::ZoneTable,
-    muted: &BTreeSet<String>,
-    capture_head: Option<&str>,
-) -> Option<String> {
-    if muted.contains(zone_id) {
-        return None;
-    }
-    match table.source(zone_id, linked) {
-        Some(src) if capture_head == Some(src.as_str()) => None,
-        other => other,
-    }
-}
-
-/// Хвост микрофона. Монитор вида в `zone.source` не пишется.
-fn overlay_sources(
-    zones: &[ZoneEndpoints],
-    _linked: &BTreeSet<String>,
-    _table: &crate::sendspin::ZoneTable,
-    _muted: &BTreeSet<String>,
-    _capture_head: Option<&str>,
-) -> Vec<ZoneEndpoints> {
-    zones.to_vec()
-}
-
-fn zone_sources(
-    zones: &[ZoneEndpoints],
-    linked: &BTreeSet<String>,
-    table: &crate::sendspin::ZoneTable,
-    muted: &BTreeSet<String>,
-    capture_head: Option<&str>,
-) -> BTreeMap<String, Option<String>> {
-    zones
-        .iter()
-        .map(|zone| {
-            (
-                zone.zone_id.clone(),
-                effective_zone_source(
-                    &zone.zone_id,
-                    linked.contains(&zone.zone_id),
-                    table,
-                    muted,
-                    capture_head,
-                ),
-            )
-        })
-        .collect()
-}
-
-fn sources_changed(
-    previous: &BTreeMap<String, Option<String>>,
-    desired: &BTreeMap<String, Option<String>>,
-) -> bool {
-    previous != desired
-}
-
-/// Имя или набор зон Sendspin. Порядок строк не важен.
-fn sendspin_zones_changed(prev: &[VirtualZone], next: &[VirtualZone]) -> bool {
-    let catalog = |zones: &[VirtualZone]| -> BTreeMap<String, String> {
-        zones
-            .iter()
-            .map(|zone| (zone.zone_id.clone(), zone.name.clone()))
-            .collect()
-    };
-    catalog(prev) != catalog(next)
-}
-
-fn refresh_linked(zones: &RefCell<Vec<VirtualZone>>, linked: &RefCell<BTreeSet<String>>) -> bool {
-    let ids: Vec<String> = zones.borrow().iter().map(|z| z.zone_id.clone()).collect();
-    if ids.is_empty() {
-        let mut current = linked.borrow_mut();
-        if current.is_empty() {
-            return false;
-        }
-        current.clear();
-        return true;
-    }
-    let Ok(dump) = crate::virtual_output::dump_text() else {
-        return false;
-    };
-    let now = crate::virtual_output::linked_zone_ids(&dump, &ids);
-    let mut current = linked.borrow_mut();
-    if *current == now {
-        return false;
-    }
-    *current = now;
-    true
-}
-
 fn zones_have_sinks(zones: &[ZoneEndpoints]) -> bool {
     zones.iter().any(|z| !z.endpoints.is_empty())
 }
@@ -735,79 +647,6 @@ fn handle_set_playback_target(
     SetCaptureTargetOutcome::Changed
 }
 
-/// Mute помнит набор. Монитор вида в `zone.source` не пишется.
-/// Тот же набор — no-op.
-/// PipeWire: живой tx микширует на месте, RTP остаётся. Нет runner
-/// или монитор не встал — дроп и вооружение гейта.
-/// ALSA: микшера зоны нет, набор пишется, runner не рвём, RTP на месте.
-fn handle_set_muted_zones(
-    current: &RefCell<BTreeSet<String>>,
-    zones: Vec<String>,
-    half: &mut RoleHalf,
-    transport: &Transport,
-    linked: &BTreeSet<String>,
-    table: &crate::sendspin::ZoneTable,
-    backend: crate::config::Backend,
-    capture_key: Option<&str>,
-    previous_sources: &mut BTreeMap<String, Option<String>>,
-) -> SetCaptureTargetOutcome {
-    let next: BTreeSet<String> = zones.into_iter().collect();
-    if *current.borrow() == next {
-        return SetCaptureTargetOutcome::Unchanged;
-    }
-    *current.borrow_mut() = next;
-    let head = capture_head_name(backend, capture_key);
-    if backend == crate::config::Backend::Alsa {
-        *previous_sources = zone_sources(
-            &transport.zones,
-            linked,
-            table,
-            &current.borrow(),
-            head.as_deref(),
-        );
-        tracing::info!("tx: у графа ALSA нет микшера зоны, RTP на месте");
-        return SetCaptureTargetOutcome::Changed;
-    }
-    let mixed = match half.runner.as_mut() {
-        Some(runner) => {
-            let muted_now = current.borrow();
-            let overlay = overlay_sources(
-                &transport.zones,
-                linked,
-                table,
-                &muted_now,
-                head.as_deref(),
-            );
-            match runner.reconcile_monitors(&overlay) {
-                Ok(()) => {
-                    *previous_sources = zone_sources(
-                        &transport.zones,
-                        linked,
-                        table,
-                        &muted_now,
-                        head.as_deref(),
-                    );
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!("tx: монитор в живой микс не встал, пересобираем: {e:#}");
-                    false
-                }
-            }
-        }
-        None => false,
-    };
-    if mixed {
-        tracing::info!("tx: RTP микрофона на месте");
-        SetCaptureTargetOutcome::Changed
-    } else {
-        tracing::info!("tx: заглушённые зоны изменились, пересборка");
-        drop_runner(&mut half.runner);
-        half.gate.arm(&mut half.policy);
-        SetCaptureTargetOutcome::Changed
-    }
-}
-
 /// Чем открыть голову захвата. Строка ALSA — только alsasrc.
 /// На PipeWire такая строка и пустая цель оставляют голову тишиной.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -856,15 +695,6 @@ fn rx_open(backend: crate::config::Backend, key: Option<&str>) -> RxOpen {
             key.and_then(crate::pipeline::configured_pipewire_node)
                 .map(str::to_string),
         ),
-    }
-}
-
-/// Имя, которое голова уже открыла. Тишина и отсутствующая цель — None:
-/// монитор зоны с ним не совпадает и в оверлее остаётся.
-fn capture_head_name(backend: crate::config::Backend, key: Option<&str>) -> Option<String> {
-    match tx_open(backend, key) {
-        TxOpen::Alsa(name) | TxOpen::PipeWire(name) => Some(name),
-        TxOpen::Silence | TxOpen::Missing => None,
     }
 }
 
@@ -1223,9 +1053,8 @@ pub(crate) fn resolve_roles(
             let roles = canonical(roles);
             anyhow::ensure!(
                 !roles.is_empty(),
-                "авто-детект не нашёл ни одной рабочей роли (capture_device/playback_device; \
-                 для rx с playback_backend=\"pipewire\" устройство не нужно — \
-                 проверь, что PipeWire запущен и агент видит его сокет, см. deploy/README.md)"
+                "авто-детект не нашёл ни одной рабочей роли \
+                 (для playback_backend=\"pipewire\" проверь, что PipeWire запущен и агент видит его сокет)"
             );
             Ok(roles)
         }
@@ -1310,10 +1139,7 @@ fn gst_domain(
     let feeds_failed: RefCell<bool> = RefCell::new(false);
     let capture_target: RefCell<Option<String>> = RefCell::new(None);
     let playback_target: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let muted_zones: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
     let mut cables = crate::virtual_output::Cables::default();
-    let virtual_zones: RefCell<Vec<VirtualZone>> = RefCell::new(Vec::new());
-    let linked: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
     let mut soloist = crate::soloist::Receivers::default();
     let soloist_active = soloist.active_handle();
     let table: RefCell<crate::sendspin::ZoneTable> =
@@ -1337,10 +1163,6 @@ fn gst_domain(
         &soloist_key,
         &soloist_zones,
     );
-    // Источники, с которыми tx собран после последней успешной сборки (не предикат пересборки).
-    let built_sources: RefCell<BTreeMap<String, Option<String>>> = RefCell::new(BTreeMap::new());
-    // Карта источников на прошлом кадре опроса; пересборка — только при отличии от текущего кадра.
-    let mut previous_sources: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut next_links = Instant::now();
     // Применённая матрица зон (ChannelMap) — только rx-половина.
     // branches — карта на порт, когда у зоны несколько источников.
@@ -1377,7 +1199,7 @@ fn gst_domain(
                 // Тот же бэкенд, что у rx: PipeWire не отдаёт ALSA захвату от root.
                 // Строка ALSA целью не открывается: голова остаётся тишиной.
                 crate::config::Backend::PipeWire => {
-                    pipewire_socket_ready()?;
+                    crate::pw::socket_ready()?;
                     let key = capture_target.borrow().clone();
                     let target = match tx_open(cfg.playback_backend, key.as_deref()) {
                         TxOpen::PipeWire(node) => Some(node),
@@ -1385,7 +1207,6 @@ fn gst_domain(
                     };
                     let mut bind = pipeline_bind(&link);
                     if silent {
-                        *built_sources.borrow_mut() = BTreeMap::new();
                         Runner::new_tx_pw(
                             &cfg.pipeline,
                             &[],
@@ -1394,26 +1215,9 @@ fn gst_domain(
                             bind.as_mut(),
                         )?
                     } else {
-                        let linked_now = linked.borrow();
-                        let table_now = table.borrow();
-                        let muted_now = muted_zones.borrow();
-                        let zones = overlay_sources(
-                            &t.zones,
-                            &linked_now,
-                            &table_now,
-                            &muted_now,
-                            target.as_deref(),
-                        );
-                        let sources = zone_sources(
-                            &t.zones,
-                            &linked_now,
-                            &table_now,
-                            &muted_now,
-                            target.as_deref(),
-                        );
                         let mut runner = Runner::new_tx_pw(
                             &cfg.pipeline,
-                            &zones,
+                            &t.zones,
                             t.dscp,
                             target.as_deref(),
                             bind.as_mut(),
@@ -1421,7 +1225,6 @@ fn gst_domain(
                         let wanted = feeds_cell.borrow().clone();
                         runner.reconcile_feeds(&wanted, t.dscp, bind.as_mut())?;
                         feeds_built(&feeds_applied, &feeds_failed, &wanted);
-                        *built_sources.borrow_mut() = sources;
                         runner
                     }
                 }
@@ -1461,7 +1264,7 @@ fn gst_domain(
                 )?
             }
             crate::config::Backend::PipeWire => {
-                pipewire_socket_ready()?;
+                crate::pw::socket_ready()?;
                 let keys = playback_target.borrow().clone();
                 let route = match crate::inputs::live_sink_nodes() {
                     Some(sinks) => {
@@ -1547,9 +1350,6 @@ fn gst_domain(
                 if let Some(h) = rx_half.as_mut() {
                     stop_half(h);
                 }
-            }
-            Ok(CtlMsg::SetParam { .. }) => {
-                tracing::warn!("SetParam: не поддерживается в v1, игнорируем")
             }
             Ok(CtlMsg::SetEndpoints { zones, dscp }) => match tx_half.as_mut() {
                 None => tracing::debug!("SetEndpoints: у узла нет tx-половины — игнорируем"),
@@ -1641,29 +1441,6 @@ fn gst_domain(
                     "DisableController в gst-домене: должен перехватываться bridge — игнорируем"
                 )
             }
-            Ok(CtlMsg::SetVirtualOutput { enabled }) => {
-                if tx_half.is_none() {
-                    tracing::debug!("SetVirtualOutput: нет tx — игнорируем");
-                } else if !enabled {
-                    cables.clear();
-                    virtual_zones.borrow_mut().clear();
-                    let had = !linked.borrow().is_empty();
-                    linked.borrow_mut().clear();
-                    let advertised = crate::virtual_output::advertise(&hardware_inputs, None);
-                    if events
-                        .try_send(AgentMsg::Inputs { inputs: advertised })
-                        .is_err()
-                    {
-                        tracing::warn!("Inputs не отправлены");
-                    }
-                    if had {
-                        if let Some(h) = tx_half.as_mut() {
-                            drop_runner(&mut h.runner);
-                            h.gate.arm(&mut h.policy);
-                        }
-                    }
-                }
-            }
             Ok(CtlMsg::SetVirtualZones { zones }) => {
                 if tx_half.is_none() {
                     tracing::debug!("SetVirtualZones: нет tx — игнорируем");
@@ -1682,14 +1459,6 @@ fn gst_domain(
                             crate::virtual_output::advertise(&hardware_inputs, None)
                         }
                     };
-                    *virtual_zones.borrow_mut() = zones;
-                    if let Some(h) = tx_half.as_mut() {
-                        if refresh_linked(&virtual_zones, &linked) {
-                            tracing::info!("tx: виртуальный выход занял зону, пересборка");
-                            drop_runner(&mut h.runner);
-                            h.gate.arm(&mut h.policy);
-                        }
-                    }
                     if events
                         .try_send(AgentMsg::Inputs { inputs: advertised })
                         .is_err()
@@ -1747,18 +1516,10 @@ fn gst_domain(
                 if tx_half.is_none() {
                     tracing::debug!("SetSendspin: нет tx — игнорируем");
                 } else {
-                    let changed = sendspin_zones_changed(&sendspin_zones, &zones);
                     table.borrow_mut().sync(&zones);
                     let iface = link_cell.borrow().as_ref().map(|link| link.name.clone());
                     players.sync(&zones, iface.as_deref());
                     sendspin_zones = zones;
-                    if changed {
-                        if let Some(h) = tx_half.as_mut() {
-                            tracing::info!("tx: зоны Sendspin изменились, пересборка");
-                            drop_runner(&mut h.runner);
-                            h.gate.arm(&mut h.policy);
-                        }
-                    }
                 }
             }
             Ok(CtlMsg::SetCaptureTarget { device_key }) => match tx_half.as_mut() {
@@ -1812,26 +1573,6 @@ fn gst_domain(
                     }
                 }
             }
-            Ok(CtlMsg::SetMutedZones { zones }) => match tx_half.as_mut() {
-                None => tracing::debug!("SetMutedZones: нет tx — игнорируем"),
-                Some(h) => {
-                    let t = transport.borrow();
-                    let linked_now = linked.borrow();
-                    let table_now = table.borrow();
-                    let key = capture_target.borrow();
-                    handle_set_muted_zones(
-                        &muted_zones,
-                        zones,
-                        h,
-                        &t,
-                        &linked_now,
-                        &table_now,
-                        cfg.playback_backend,
-                        key.as_deref(),
-                        &mut previous_sources,
-                    );
-                }
-            },
             Ok(CtlMsg::ApplyUpdate { .. }) => {
                 // Команду забирает ws-домен и запускает скрипт вне этого cgroup.
                 tracing::warn!("ApplyUpdate в gst-домене — игнорируем")
@@ -1868,85 +1609,20 @@ fn gst_domain(
             let _effect = table.borrow_mut().on_wire(&zone_id, wire);
         }
 
-        let poll_links = cfg.playback_backend == crate::config::Backend::PipeWire
+        let poll_spotify = cfg.playback_backend == crate::config::Backend::PipeWire
             && Instant::now() >= next_links
-            && (!virtual_zones.borrow().is_empty()
-                || soloist.has_zones()
-                || !table.borrow().zone_ids().is_empty());
-        if poll_links {
+            && (soloist.has_zones() || !table.borrow().zone_ids().is_empty());
+        if poll_spotify {
             next_links = Instant::now() + Duration::from_secs(1);
-            if let Some(h) = tx_half.as_mut() {
-                let links_changed =
-                    !virtual_zones.borrow().is_empty() && refresh_linked(&virtual_zones, &linked);
-
-                let active = soloist_active.lock().map(|g| g.clone()).unwrap_or_default();
-                let effects = table.borrow_mut().set_spotify(&active);
-                for effect in &effects {
-                    if effect.enter_external {
-                        let _ = external_tx
-                            .try_send(crate::sendspin::External::Enter(effect.zone_id.clone()));
-                    }
-                    if effect.exit_external {
-                        let _ = external_tx
-                            .try_send(crate::sendspin::External::Exit(effect.zone_id.clone()));
-                    }
+            let active = soloist_active.lock().map(|g| g.clone()).unwrap_or_default();
+            for effect in table.borrow_mut().set_spotify(&active) {
+                if effect.enter_external {
+                    let _ = external_tx
+                        .try_send(crate::sendspin::External::Enter(effect.zone_id.clone()));
                 }
-
-                let source_map_changed = {
-                    let t = transport.borrow();
-                    let linked_now = linked.borrow();
-                    let table_now = table.borrow();
-                    let key = capture_target.borrow().clone();
-                    let head = capture_head_name(cfg.playback_backend, key.as_deref());
-                    let muted_now = muted_zones.borrow();
-                    let desired = zone_sources(
-                        &t.zones,
-                        &linked_now,
-                        &table_now,
-                        &muted_now,
-                        head.as_deref(),
-                    );
-                    let changed = sources_changed(&previous_sources, &desired);
-                    previous_sources = desired;
-                    changed
-                };
-                if links_changed || source_map_changed {
-                    let zones = {
-                        let t = transport.borrow();
-                        let linked_now = linked.borrow();
-                        let table_now = table.borrow();
-                        let key = capture_target.borrow().clone();
-                        let head = capture_head_name(cfg.playback_backend, key.as_deref());
-                        let muted_now = muted_zones.borrow();
-                        overlay_sources(
-                            &t.zones,
-                            &linked_now,
-                            &table_now,
-                            &muted_now,
-                            head.as_deref(),
-                        )
-                    };
-                    // Пересборка заново открывает RTP. Колонка тогда теряет
-                    // остальные источники, а микрофон выпадает из потока.
-                    let mixed = match h.runner.as_mut() {
-                        Some(runner) => match runner.reconcile_monitors(&zones) {
-                            Ok(()) => true,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "tx: монитор в живой микс не встал, пересобираем: {e:#}"
-                                );
-                                false
-                            }
-                        },
-                        None => false,
-                    };
-                    if mixed {
-                        tracing::info!("tx: RTP микрофона на месте");
-                    } else {
-                        tracing::info!("tx: источник зоны сменился, пересборка");
-                        drop_runner(&mut h.runner);
-                        h.gate.arm(&mut h.policy);
-                    }
+                if effect.exit_external {
+                    let _ = external_tx
+                        .try_send(crate::sendspin::External::Exit(effect.zone_id.clone()));
                 }
             }
         }
@@ -1981,75 +1657,30 @@ fn gst_domain(
             }
         }
 
-        if let Some(h) = tx_half.as_mut() {
-            if h.gate.due() {
-                let kind = h.gate.take_kind();
-                match run_restart(&make_tx, &mut h.runner, kind) {
-                    Ok(()) => {
-                        h.policy = RestartPolicy::new(RESTART_MAX_FAST);
-                        if kind == RestartKind::BuildAndStart {
-                            tracing::info!("tx: пайплайн перезапущен");
-                            emit(
-                                &events,
-                                AgentMsg::Event {
-                                    kind: EventKind::Restarted,
-                                    detail: "tx pipeline restarted".into(),
-                                },
-                            );
-                        } else {
-                            tracing::info!("tx: пайплайн пересобран (без старта — ждём Start)");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("tx: перезапуск пайплайна не удался: {e:#}");
-                        h.gate.arm(&mut h.policy);
-                    }
-                }
-            }
-        }
-        if let Some(h) = rx_half.as_mut() {
-            if h.gate.due() {
-                let kind = h.gate.take_kind();
-                match run_restart(&make_rx, &mut h.runner, kind) {
-                    Ok(()) => {
-                        h.policy = RestartPolicy::new(RESTART_MAX_FAST);
-                        if kind == RestartKind::BuildAndStart {
-                            tracing::info!("rx: пайплайн перезапущен");
-                            emit(
-                                &events,
-                                AgentMsg::Event {
-                                    kind: EventKind::Restarted,
-                                    detail: "rx pipeline restarted".into(),
-                                },
-                            );
-                        } else {
-                            tracing::info!("rx: пайплайн пересобран (без старта — ждём Start)");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("rx: перезапуск пайплайна не удался: {e:#}");
-                        h.gate.arm(&mut h.policy);
-                    }
-                }
-            }
-        }
+        poll_half_restart(Role::Tx, &mut tx_half, &make_tx, &events);
+        poll_half_restart(Role::Rx, &mut rx_half, &make_rx, &events);
 
         while let Ok(sample) = vol_rx.try_recv() {
             vols = sample;
             vol_pending = false;
         }
-        if !vol_pending && std::time::Instant::now() >= next_vol {
+        if cfg.playback_backend == crate::config::Backend::PipeWire
+            && !vol_pending
+            && std::time::Instant::now() >= next_vol
+        {
             next_vol = std::time::Instant::now() + std::time::Duration::from_secs(2);
             vol_pending = true;
             let capture = capture_target.borrow().clone();
             let selected = playback_target.borrow().clone();
-            let playback = crate::volume::playback_sample_names(
-                &selected,
-                crate::pipeline::desktop_playback_target(),
-            );
             let previous = vols.clone();
             let tx = vol_tx.clone();
             std::thread::spawn(move || {
+                let fallback = if selected.is_empty() {
+                    crate::pipeline::desktop_playback_target()
+                } else {
+                    None
+                };
+                let playback = crate::volume::playback_sample_names(&selected, fallback);
                 let sample = match crate::volume::read_dump() {
                     Some(dump) => {
                         let mut sample = crate::volume::from_dump(&dump, capture.as_deref(), &playback);
@@ -2105,22 +1736,48 @@ fn rx_playing(half: &Option<RoleHalf>) -> bool {
         || matches!(h.runner.as_ref().map(Runner::state), Some(PipelineState::Playing))
 }
 
+fn poll_half_restart(
+    role: Role,
+    half: &mut Option<RoleHalf>,
+    make_runner: &dyn Fn() -> Result<Runner>,
+    events: &mpsc::Sender<AgentMsg>,
+) {
+    let Some(h) = half.as_mut() else { return };
+    if !h.gate.due() {
+        return;
+    }
+    let tag = match role {
+        Role::Tx => "tx",
+        Role::Rx => "rx",
+    };
+    let kind = h.gate.take_kind();
+    match run_restart(make_runner, &mut h.runner, kind) {
+        Ok(()) => {
+            h.policy = RestartPolicy::new(RESTART_MAX_FAST);
+            if kind == RestartKind::BuildAndStart {
+                tracing::info!("{tag}: пайплайн перезапущен");
+                emit(
+                    events,
+                    AgentMsg::Event {
+                        kind: EventKind::Restarted,
+                        detail: format!("{tag} pipeline restarted"),
+                    },
+                );
+            } else {
+                tracing::info!("{tag}: пайплайн пересобран (без старта — ждём Start)");
+            }
+        }
+        Err(e) => {
+            tracing::warn!("{tag}: перезапуск пайплайна не удался: {e:#}");
+            h.gate.arm(&mut h.policy);
+        }
+    }
+}
+
 /// Собирает Runner через фабрику и ставит в слот (без старта).
 fn build(make_runner: &dyn Fn() -> Result<Runner>, slot: &mut Option<Runner>) -> Result<()> {
     *slot = Some(make_runner()?);
     Ok(())
-}
-
-/// Сокет пользовательской сессии PipeWire. Агент стартует с multi-user.target,
-/// раньше входа в сессию: без сокета pipewiresrc уходит в READY и падает при сносе.
-fn pipewire_socket_ready() -> Result<()> {
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into());
-    let sock = std::path::PathBuf::from(dir).join("pipewire-0");
-    if sock.exists() {
-        Ok(())
-    } else {
-        anyhow::bail!("pipewire ещё не слушает {}", sock.display());
-    }
 }
 
 /// Собирает Runner заново и запускает (рестарт после Failed при want_playing).
@@ -2254,50 +1911,12 @@ mod tests {
     }
 
     #[test]
-    fn overlay_does_not_write_the_feed_into_the_microphone() {
-        let zones = vec![zproto::ZoneEndpoints {
-            zone_id: "hall".into(),
-            endpoints: vec![],
-            source: None,
-        }];
-        let mut table = crate::sendspin::ZoneTable::new();
-        table.sync(&[zproto::VirtualZone {
-            zone_id: "hall".into(),
-            name: "Зал".into(),
-        }]);
-        table.on_wire("hall", crate::sendspin::Wire::StreamStart);
-        let linked = BTreeSet::new();
-        let out = overlay_sources(&zones, &linked, &table, &BTreeSet::new(), None);
-        assert_eq!(out[0].source, None, "Sendspin не пишется в RTP микрофона");
-
-        let preset = vec![zproto::ZoneEndpoints {
-            zone_id: "hall".into(),
-            endpoints: vec![],
-            source: Some("line".into()),
-        }];
-        let muted = BTreeSet::from(["hall".to_string()]);
-        let out = overlay_sources(
-            &preset,
-            &BTreeSet::from(["hall".to_string()]),
-            &table,
-            &muted,
-            Some("zvucast-hall-monitor"),
-        );
-        assert_eq!(
-            out[0].source.as_deref(),
-            Some("line"),
-            "оверлей не затирает source микрофона"
-        );
-    }
-
-    #[test]
     fn feed_tail_stays_quiet_and_plays_only_when_built() {
         gstreamer::init().unwrap();
         let cfg = crate::config::PipelineCfg::default_tx();
         let zones = vec![zproto::ZoneEndpoints {
             zone_id: "hall".into(),
             endpoints: vec![],
-            source: None,
         }];
         let pipe = crate::pipeline::build_tx_unicast_pw(
             &cfg,
@@ -2393,7 +2012,6 @@ mod tests {
         let zones = vec![zproto::ZoneEndpoints {
             zone_id: zone_id.into(),
             endpoints: vec![],
-            source: None,
         }];
         let pipe = crate::pipeline::build_tx_unicast_pw(
             &cfg,
@@ -2616,24 +2234,6 @@ mod tests {
         assert_eq!(rx_open(Backend::PipeWire, Some(alsa)), RxOpen::PipeWire(None));
         assert_eq!(rx_open(Backend::PipeWire, Some("zvucast")), RxOpen::PipeWire(None));
         assert_eq!(rx_open(Backend::PipeWire, Some("zvucast-hall")), RxOpen::PipeWire(None));
-    }
-
-    #[test]
-    fn sources_changed() {
-        let sendspin = |src: &str| {
-            let mut m = BTreeMap::new();
-            m.insert("hall".into(), Some(src.into()));
-            m
-        };
-        let frame_s = sendspin("zvucast-sendspin-hall-monitor");
-        let frame_m = sendspin("spotify-monitor");
-
-        let mut previous = frame_s.clone();
-        assert!(super::sources_changed(&previous, &frame_m));
-        previous = frame_m.clone();
-        assert!(super::sources_changed(&previous, &frame_s));
-        previous = frame_s.clone();
-        assert!(super::sources_changed(&previous, &frame_m));
     }
 
     fn cfg_for_mixed() -> AgentConfig {
@@ -2981,7 +2581,6 @@ mod tests {
                     ip: "192.0.2.36".into(),
                     port: 5004,
                 }],
-                source: None,
             }],
             40,
             &mut tx_half,
@@ -3050,7 +2649,6 @@ mod tests {
                         port: 5004,
                     })
                     .collect(),
-                source: None,
             }]
         };
         let eps1 = eps(&["192.0.2.36", "192.0.2.99"]);
@@ -3134,7 +2732,6 @@ mod tests {
                     ip: "192.0.2.36".into(),
                     port: 5004,
                 }],
-                source: None,
             }],
             40,
             &mut half,
@@ -3217,7 +2814,6 @@ mod tests {
                     ip: "192.0.2.36".into(),
                     port: 5004,
                 }],
-                source: None,
             }],
             40,
             &mut half,
@@ -3678,193 +3274,6 @@ mod tests {
         );
         assert!(half.runner.is_none());
         assert_eq!(target.borrow().as_deref(), Some("zvucast"));
-    }
-
-    #[test]
-    fn muted_zone_change_keeps_the_runner_when_reconcile_succeeds() {
-        gstreamer::init().unwrap();
-        let muted = RefCell::new(BTreeSet::new());
-        let mut half = RoleHalf::new();
-        half.runner = Some(Runner::from_pipeline_for_test(gstreamer::Pipeline::new()));
-        let transport = Transport::default();
-        let linked = BTreeSet::new();
-        let table = crate::sendspin::ZoneTable::new();
-        let mut previous_sources =
-            BTreeMap::from([("stale".to_string(), Some("monitor".to_string()))]);
-        let call = |zones: Vec<String>,
-                    half: &mut RoleHalf,
-                    previous: &mut BTreeMap<String, Option<String>>| {
-            handle_set_muted_zones(
-                &muted,
-                zones,
-                half,
-                &transport,
-                &linked,
-                &table,
-                crate::config::Backend::PipeWire,
-                None,
-                previous,
-            )
-        };
-
-        assert_eq!(
-            call(vec![], &mut half, &mut previous_sources),
-            SetCaptureTargetOutcome::Unchanged
-        );
-        assert!(half.runner.is_some());
-        assert!(half.gate.restart_at.is_none());
-        assert_eq!(
-            previous_sources.get("stale").map(Option::as_deref),
-            Some(Some("monitor"))
-        );
-
-        assert_eq!(
-            call(vec!["hall".into()], &mut half, &mut previous_sources),
-            SetCaptureTargetOutcome::Changed
-        );
-        assert!(
-            half.runner.is_some(),
-            "живой runner остаётся, если reconcile вернул Ok"
-        );
-        assert!(half.gate.restart_at.is_none());
-        assert_eq!(*muted.borrow(), BTreeSet::from(["hall".to_string()]));
-        let head = capture_head_name(crate::config::Backend::PipeWire, None);
-        assert_eq!(
-            previous_sources,
-            zone_sources(
-                &transport.zones,
-                &linked,
-                &table,
-                &muted.borrow(),
-                head.as_deref()
-            )
-        );
-
-        assert_eq!(
-            call(vec!["hall".into()], &mut half, &mut previous_sources),
-            SetCaptureTargetOutcome::Unchanged
-        );
-        assert!(half.runner.is_some());
-        assert!(half.gate.restart_at.is_none());
-    }
-
-    #[test]
-    fn muted_zone_change_on_alsa_keeps_the_runner() {
-        gstreamer::init().unwrap();
-        let muted = RefCell::new(BTreeSet::new());
-        let mut half = RoleHalf::new();
-        half.runner = Some(Runner::from_pipeline_for_test(gstreamer::Pipeline::new()));
-        let transport = Transport {
-            zones: vec![zproto::ZoneEndpoints {
-                zone_id: "hall".into(),
-                endpoints: vec![],
-                source: None,
-            }],
-            dscp: 0,
-        };
-        let linked = BTreeSet::new();
-        let table = crate::sendspin::ZoneTable::new();
-        let mut previous_sources = BTreeMap::new();
-        assert_eq!(
-            handle_set_muted_zones(
-                &muted,
-                vec!["hall".into()],
-                &mut half,
-                &transport,
-                &linked,
-                &table,
-                crate::config::Backend::Alsa,
-                None,
-                &mut previous_sources,
-            ),
-            SetCaptureTargetOutcome::Changed
-        );
-        assert!(half.runner.is_some());
-        assert!(half.gate.restart_at.is_none());
-        assert_eq!(*muted.borrow(), BTreeSet::from(["hall".to_string()]));
-        let head = capture_head_name(crate::config::Backend::Alsa, None);
-        assert_eq!(
-            previous_sources,
-            zone_sources(
-                &transport.zones,
-                &linked,
-                &table,
-                &muted.borrow(),
-                head.as_deref()
-            )
-        );
-
-        let stored = previous_sources.clone();
-        assert_eq!(
-            handle_set_muted_zones(
-                &muted,
-                vec!["hall".into()],
-                &mut half,
-                &transport,
-                &linked,
-                &table,
-                crate::config::Backend::Alsa,
-                None,
-                &mut previous_sources,
-            ),
-            SetCaptureTargetOutcome::Unchanged
-        );
-        assert!(half.runner.is_some());
-        assert!(half.gate.restart_at.is_none());
-        assert_eq!(previous_sources, stored);
-    }
-
-    #[test]
-    fn muted_zone_change_keeps_the_runner_when_the_zone_mixer_matches() {
-        gstreamer::init().unwrap();
-        let pipe = gstreamer::Pipeline::new();
-        let mix = gstreamer::ElementFactory::make("identity")
-            .property("name", "zmix-hall")
-            .build()
-            .unwrap();
-        pipe.add(&mix).unwrap();
-        let muted = RefCell::new(BTreeSet::new());
-        let mut half = RoleHalf::new();
-        half.runner = Some(Runner::from_pipeline_for_test(pipe));
-        let transport = Transport {
-            zones: vec![zproto::ZoneEndpoints {
-                zone_id: "hall".into(),
-                endpoints: vec![],
-                source: None,
-            }],
-            dscp: 0,
-        };
-        let linked = BTreeSet::new();
-        let table = crate::sendspin::ZoneTable::new();
-        let mut previous_sources = BTreeMap::new();
-        assert_eq!(
-            handle_set_muted_zones(
-                &muted,
-                vec!["hall".into()],
-                &mut half,
-                &transport,
-                &linked,
-                &table,
-                crate::config::Backend::PipeWire,
-                None,
-                &mut previous_sources,
-            ),
-            SetCaptureTargetOutcome::Changed
-        );
-        assert!(half.runner.is_some(), "живой runner остаётся");
-        assert!(half.gate.restart_at.is_none());
-        assert_eq!(*muted.borrow(), BTreeSet::from(["hall".to_string()]));
-        let head = capture_head_name(crate::config::Backend::PipeWire, None);
-        assert_eq!(
-            previous_sources,
-            zone_sources(
-                &transport.zones,
-                &linked,
-                &table,
-                &muted.borrow(),
-                head.as_deref()
-            )
-        );
     }
 
     #[test]

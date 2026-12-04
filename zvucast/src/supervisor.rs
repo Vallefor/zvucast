@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gstreamer as gst;
@@ -55,18 +54,10 @@ pub struct Runner {
     stop_flag: Arc<AtomicBool>,
     /// pw-record общего line-in.
     captures: Vec<MonitorCapture>,
-    /// pw-record монитора зоны. Снимается отдельно, чтобы не ронять RTP.
-    monitors: Vec<ZoneMonitor>,
     /// pw-record хвостов видов. Не пишет в микшер микрофона.
     feed_captures: Vec<FeedCapture>,
     /// pw-play колонок. Нет, пока rx не через PipeWire.
     playback: Option<DesktopPlay>,
-}
-
-struct ZoneMonitor {
-    zone_id: String,
-    node: String,
-    capture: MonitorCapture,
 }
 
 struct FeedCapture {
@@ -157,16 +148,8 @@ impl MonitorCapture {
         let stop_thread = self.stop.clone();
         let thread = match std::thread::Builder::new()
             .name("zvucast-capture".into())
-            .spawn(move || {
-                feed_capture(
-                    CaptureSource {
-                        inner: stdout,
-                        pending: child_stdout_queued,
-                    },
-                    appsrc,
-                    stop_thread,
-                )
-            }) {
+            .spawn(move || feed_capture(stdout, appsrc, stop_thread))
+        {
             Ok(thread) => thread,
             Err(e) => {
                 let _ = child.kill();
@@ -272,8 +255,6 @@ fn play_desktop(
             tracing::warn!("pw-play: выбранные выходы не совпали с живыми sink");
         }
     }
-    // Соседний журнал: пауза между записями и нули в байтах. На звук не влияет.
-    let mut tap = PlayTap::start();
     let mut held: Option<Vec<u8>> = None;
     let mut held_done: Vec<bool> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -281,7 +262,6 @@ fn play_desktop(
             let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
                 // Нет RTP — процесс не должен висеть suspended со ссылками.
                 // В Null try_pull возвращается сразу, без паузы это был бы пустой цикл.
-                tap.mark(b'E', &[], None);
                 for slot in &players {
                     close_player(slot);
                 }
@@ -303,10 +283,8 @@ fn play_desktop(
                 if let Some(slot) = players.first() {
                     if !held_done.first().copied().unwrap_or(true) {
                         let fate = write_player(slot, bytes, None);
-                        let alive = fate.alive();
-                        waiting = matches!(fate, PushFate::Early { .. });
-                        tap.mark(fate.kind(), bytes, fate.queued());
-                        if !alive {
+                        waiting = matches!(fate, PushFate::Early);
+                        if !fate.alive() {
                             close_player(slot);
                         }
                         if !waiting {
@@ -321,13 +299,8 @@ fn play_desktop(
                         continue;
                     }
                     let fate = write_player(slot, bytes, Some(name.as_str()));
-                    let alive = fate.alive();
-                    let early = matches!(fate, PushFate::Early { .. });
-                    // Один и тот же буфер уходит во все слоты. Журнал ведём по первому.
-                    if index == 0 {
-                        tap.mark(fate.kind(), bytes, fate.queued());
-                    }
-                    if !alive {
+                    let early = matches!(fate, PushFate::Early);
+                    if !fate.alive() {
                         close_player(slot);
                     }
                     if early {
@@ -399,43 +372,36 @@ fn write_player(slot: &Mutex<Option<Child>>, bytes: &[u8], sink_node: Option<&st
 /// Выброс здесь и был щелчком. Свободного места меньше куска — тоже нельзя:
 /// хвост разрежет каналы.
 fn playback_chunk_fits(queued: usize, free: usize, len: usize) -> bool {
-    let under_cap = !pipe_cap_enabled() || queued < play_pipe_bytes();
-    len > 0 && under_cap && free >= len
+    len > 0 && queued < play_pipe_bytes() && free >= len
 }
 
 /// Слот жив во всех ветках, кроме смерти процесса. Буфер мог не лечь,
 /// только если пайп ядра не вмещает его целиком.
 fn push_playback(mut pipe: std::fs::File, bytes: &[u8]) -> PushFate {
     if bytes.is_empty() {
-        return PushFate::Written { queued_before: None };
+        return PushFate::Written;
     }
-    let room = pipe_room(&pipe);
-    if let Some((queued, free)) = room {
-        if pipe_cap_enabled() && queued >= play_pipe_bytes() {
-            return PushFate::Early {
-                queued_before: Some(queued),
-            };
+    if let Some((queued, free)) = pipe_room(&pipe) {
+        if queued >= play_pipe_bytes() {
+            return PushFate::Early;
         }
         if !playback_chunk_fits(queued, free, bytes.len()) {
-            return PushFate::Dropped {
-                queued_before: Some(queued),
-            };
+            return PushFate::Dropped;
         }
     }
-    let queued_before = room.map(|(queued, _)| queued);
     match pipe.write_all(bytes) {
-        Ok(()) => PushFate::Written { queued_before },
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => PushFate::Blocked { queued_before },
+        Ok(()) => PushFate::Written,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => PushFate::Blocked,
         Err(_) => PushFate::Dead,
     }
 }
 
 enum PushFate {
-    Written { queued_before: Option<usize> },
-    Dropped { queued_before: Option<usize> },
+    Written,
+    Dropped,
     /// Запас пайпа уже набран. Байты не записаны, вызывающий повторит их.
-    Early { queued_before: Option<usize> },
-    Blocked { queued_before: Option<usize> },
+    Early,
+    Blocked,
     Dead,
 }
 
@@ -443,205 +409,6 @@ impl PushFate {
     fn alive(&self) -> bool {
         !matches!(self, PushFate::Dead)
     }
-
-    fn kind(&self) -> u8 {
-        match self {
-            PushFate::Written { .. } => b'W',
-            PushFate::Dropped { .. } => b'D',
-            PushFate::Early { .. } => b'H',
-            PushFate::Blocked { .. } => b'B',
-            PushFate::Dead => b'X',
-        }
-    }
-
-    fn queued(&self) -> Option<usize> {
-        match self {
-            PushFate::Written { queued_before }
-            | PushFate::Dropped { queued_before }
-            | PushFate::Early { queued_before }
-            | PushFate::Blocked { queued_before } => *queued_before,
-            PushFate::Dead => None,
-        }
-    }
-}
-
-/// Журнал байтов, которые поток отдаёт в pw-play.
-///
-/// Строка пишется в другом потоке: файловый ввод здесь сам стал бы паузой,
-/// которую измеряем. Канал короткий, при переполнении звук не ждёт.
-struct PlayTap {
-    tx: Option<mpsc::SyncSender<TapRec>>,
-    logger: Option<JoinHandle<()>>,
-    last: Option<Instant>,
-    at_frame: u64,
-}
-
-struct TapRec {
-    kind: u8,
-    unix_us: u64,
-    gap_us: u32,
-    frames: u32,
-    at_frame: u64,
-    queued: u32,
-    zero_frames: u32,
-    longest_zero: u32,
-    lead: u32,
-    tail: u32,
-}
-
-impl PlayTap {
-    fn start() -> Self {
-        let (tx, rx) = mpsc::sync_channel(1024);
-        let logger = std::thread::Builder::new()
-            .name("play-tap".to_string())
-            .spawn(move || play_tap_logger(rx))
-            .ok();
-        Self {
-            tx: logger.as_ref().map(|_| tx),
-            logger,
-            last: None,
-            at_frame: 0,
-        }
-    }
-
-    fn mark(&mut self, kind: u8, bytes: &[u8], queued: Option<usize>) {
-        let Some(tx) = self.tx.as_ref() else {
-            return;
-        };
-        let now = Instant::now();
-        let gap_us = self
-            .last
-            .map(|prev| {
-                now.duration_since(prev)
-                    .as_micros()
-                    .min(u128::from(u32::MAX)) as u32
-            })
-            .unwrap_or(0);
-        self.last = Some(now);
-        let unix_us = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_micros() as u64)
-            .unwrap_or(0);
-        let frames = (bytes.len() / 4) as u32;
-        let (zero_frames, longest_zero, lead, tail) = silence_in_s16le(bytes);
-        let queued = queued.map(|n| n.min(u32::MAX as usize) as u32).unwrap_or(u32::MAX);
-        let rec = TapRec {
-            kind,
-            unix_us,
-            gap_us,
-            frames,
-            at_frame: self.at_frame,
-            queued,
-            zero_frames,
-            longest_zero,
-            lead,
-            tail,
-        };
-        if kind == b'W' {
-            self.at_frame = self.at_frame.saturating_add(u64::from(frames));
-        }
-        let _ = tx.try_send(rec);
-    }
-}
-
-impl Drop for PlayTap {
-    fn drop(&mut self) {
-        self.tx.take();
-        if let Some(logger) = self.logger.take() {
-            let _ = logger.join();
-        }
-    }
-}
-
-fn play_tap_logger(rx: mpsc::Receiver<TapRec>) {
-    let mut file = match std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o644)
-        .open("/tmp/zvucast-play-tap.log")
-    {
-        Ok(file) => file,
-        Err(e) => {
-            tracing::warn!("журнал проигрывателя не открылся: {e}");
-            return;
-        }
-    };
-    let _ = writeln!(
-        file,
-        "# kind unix_us gap_us frames at_frame queued zero_frames longest_zero lead tail"
-    );
-    let mut lines = 0u32;
-    while let Ok(rec) = rx.recv() {
-        if lines >= 200_000 {
-            continue;
-        }
-        let queued = if rec.queued == u32::MAX {
-            -1
-        } else {
-            rec.queued as i64
-        };
-        if writeln!(
-            file,
-            "{} {} {} {} {} {} {} {} {} {}",
-            rec.kind as char,
-            rec.unix_us,
-            rec.gap_us,
-            rec.frames,
-            rec.at_frame,
-            queued,
-            rec.zero_frames,
-            rec.longest_zero,
-            rec.lead,
-            rec.tail
-        )
-        .is_err()
-        {
-            return;
-        }
-        lines += 1;
-        if lines % 64 == 0 {
-            let _ = file.flush();
-        }
-    }
-    let _ = file.flush();
-}
-
-/// Кадры, где оба канала тише порога, и самая длинная такая серия в буфере.
-///
-/// Порог 200 — тот же, что у разбора монитора. Тон в этот пайп приходит
-/// с пиком около тысячи, так что серия длиннее кванта — уже дыра в байтах,
-/// а не нуль на пересечении волны.
-fn silence_in_s16le(bytes: &[u8]) -> (u32, u32, u32, u32) {
-    const THRESH: u16 = 200;
-    let mut zeros = 0u32;
-    let mut run = 0u32;
-    let mut longest = 0u32;
-    let mut lead = 0u32;
-    let mut tail = 0u32;
-    let mut seen_loud = false;
-    let mut index = 0;
-    while index + 4 <= bytes.len() {
-        let left = i16::from_le_bytes([bytes[index], bytes[index + 1]]);
-        let right = i16::from_le_bytes([bytes[index + 2], bytes[index + 3]]);
-        if left.unsigned_abs() < THRESH && right.unsigned_abs() < THRESH {
-            zeros += 1;
-            run += 1;
-            if run > longest {
-                longest = run;
-            }
-            if !seen_loud {
-                lead = run;
-            }
-            tail = run;
-        } else {
-            seen_loud = true;
-            run = 0;
-            tail = 0;
-        }
-        index += 4;
-    }
-    (zeros, longest, lead, tail)
 }
 
 fn pipe_room(fd: &impl AsFd) -> Option<(usize, usize)> {
@@ -708,8 +475,6 @@ fn spawn_player(sink_node: Option<&str>) -> Result<Child> {
         ms,
         stock,
         quantum = PLAY_QUANTUM,
-        cap = pipe_cap_enabled(),
-        pipe_ms = pipe_cap_ms(),
         target = %target,
         "pw-play: запас колонки"
     );
@@ -835,37 +600,18 @@ fn node_id_from_list(text: &str, name: &str) -> Option<String> {
 /// значение по умолчанию; ручка может его сменить без перезапуска PipeWire.
 /// Ошибка не роняет плеер: без команды остаётся запас из файла.
 fn apply_device_stock(node_name: &str, frames: u32) {
-    let listed = Command::new("timeout")
-        .args(["3", "pw-cli", "ls", "Node"])
-        .output();
-    let Ok(listed) = listed else {
-        tracing::warn!(node = node_name, "запас колонки: pw-cli не запустился");
+    let Ok(text) = crate::pw::pw_cli(&["ls", "Node"]) else {
+        tracing::warn!(node = node_name, "запас колонки: pw-cli не ответил");
         return;
     };
-    if !listed.status.success() {
-        tracing::warn!(node = node_name, "запас колонки: список узлов пуст");
-        return;
-    }
-    let text = String::from_utf8_lossy(&listed.stdout);
     let Some(id) = node_id_from_list(&text, node_name) else {
         tracing::warn!(node = node_name, "запас колонки: узел не найден");
         return;
     };
     let param = format!("{{ params = [ \"api.alsa.headroom\" {frames} ] }}");
-    let set = Command::new("timeout")
-        .args(["3", "pw-cli", "set-param", &id, "Props", &param])
-        .output();
-    match set {
-        Ok(out) if out.status.success() => {
-            tracing::info!(node = node_name, id, frames, "запас колонки: кольцо");
-        }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            tracing::warn!(node = node_name, frames, %err, "запас колонки: кольцо не встало");
-        }
-        Err(e) => {
-            tracing::warn!(node = node_name, "запас колонки: {e}");
-        }
+    match crate::pw::pw_cli(&["set-param", &id, "Props", &param]) {
+        Ok(_) => tracing::info!(node = node_name, id, frames, "запас колонки: кольцо"),
+        Err(e) => tracing::warn!(node = node_name, frames, "{e:#}"),
     }
 }
 
@@ -875,48 +621,8 @@ fn configured_play_ms() -> u32 {
 
 /// Сколько звука держим в пайпе перед `pw-play`, стерео s16, 48 кГц.
 /// Полный пайп ядра — десятки килобайт и сотни миллисекунд.
-/// `ZVUCAST_PIPE_MS` задаёт потолок отдельно от запаса кольца.
 fn play_pipe_bytes() -> usize {
-    let ms = std::env::var("ZVUCAST_PIPE_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .filter(|ms| *ms >= 1)
-        .unwrap_or_else(configured_play_ms);
-    48_000 * 4 * ms as usize / 1_000
-}
-
-fn pipe_cap_ms() -> u32 {
-    std::env::var("ZVUCAST_PIPE_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .filter(|ms| *ms >= 1)
-        .unwrap_or_else(configured_play_ms)
-}
-
-/// Потолок трубы перед `pw-play`. `ZVUCAST_PIPE_CAP=0` возвращает старое
-/// поведение: писать, пока ядро принимает, не оглядываясь на длину очереди.
-fn pipe_cap_enabled() -> bool {
-    match std::env::var("ZVUCAST_PIPE_CAP") {
-        Ok(raw) => {
-            let raw = raw.trim();
-            raw != "0" && !raw.eq_ignore_ascii_case("off")
-        }
-        Err(_) => true,
-    }
-}
-
-/// Когда слать уже готовый кусок.
-///
-/// Срок в прошлом не догоняем пачкой: иначе квант PipeWire (пачка кусков,
-/// прочитанная сразу после ожидания) уходит в сокет одним залпом. Следующий
-/// кусок ждёт полный период. Живой захват этим больше не пользуется:
-/// слоты считает [`FeedPacer`].
-#[cfg(test)]
-fn pace_deadline(previous: Option<Instant>, now: Instant, period: Duration) -> (Option<Duration>, Instant) {
-    match previous {
-        Some(at) if at > now => (Some(at - now), at + period),
-        _ => (None, now + period),
-    }
+    48_000 * 4 * configured_play_ms() as usize / 1_000
 }
 
 /// Кадр на проводе. 5 мс, 240 отсчётов на канал, 960 байт. С RTP-заголовком
@@ -1048,22 +754,8 @@ impl PtsClock {
     }
 }
 
-struct CaptureSource<R> {
-    inner: R,
-    /// Глубина трубы. Чтение её не смотрит: ноль не значит, что квант ещё не пришёл.
-    #[allow(dead_code)]
-    pending: fn(&R) -> usize,
-}
-
-impl<R: Read> Read for CaptureSource<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf)
-    }
-}
-
-fn child_stdout_queued(stdout: &std::process::ChildStdout) -> usize {
-    pipe_room(stdout).map(|(queued, _)| queued).unwrap_or(0)
-}
+/// Запас метки впереди часов пайплайна, нс (16 мс).
+const CAPTURE_MAX_LEAD_NS: u64 = 16_000_000;
 
 enum CapturePush {
     In,
@@ -1098,7 +790,7 @@ fn push_capture_chunk(appsrc: &gst_app::AppSrc, raw: &[u8], pts: u64, dur_ns: u6
 }
 
 fn feed_capture(
-    mut stdout: CaptureSource<impl Read>,
+    mut stdout: impl Read,
     appsrc: gst_app::AppSrc,
     stop: Arc<AtomicBool>,
 ) {
@@ -1109,30 +801,21 @@ fn feed_capture(
     // Срок позади дополнительно не спим: чтение кванта уже ждало звук, второй
     // сон уводит слот за 100 мс и шкала начинается заново на каждом кадре.
     // Старше 100 мс долг прощается. Метка — время прихода минус то, что ещё
-    // лежит в копилке, и только вперёд. Дальше 32 мс впереди часов пайплайна
-    // кадр не ставим, ждём. Тишину в микшер не пишем.
+    // лежит в копилке, и только вперёд. Дальше CAPTURE_MAX_LEAD_NS впереди
+    // часов пайплайна кадр не ставим, ждём. Тишину в микшер не пишем.
     appsrc.set_property("do-timestamp", false);
     appsrc.set_property("max-buffers", 32u64);
     let mut raw = [0u8; CAPTURE_BYTES];
     let mut acc = Vec::<u8>::with_capacity(FRAME_BYTES * 4);
-    let mut capture_times = crate::tx_tap::CaptureTimes::default();
     let mut pacer = FeedPacer::new(FRAME_BYTES, Duration::from_nanos(FRAME_NS));
     let mut clock = PtsClock {
         base_ns: 0,
         samples: 0,
     };
-    // 256 кадров @ 48 кГц ≈ 5.3 мс. Запас сверху — дрожание чтения.
-    // `ZVUCAST_MAX_LEAD_MS`: было 32, урезали до 16.
-    let max_lead_ns: u64 = std::env::var("ZVUCAST_MAX_LEAD_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(16)
-        .saturating_mul(1_000_000);
     while !stop.load(Ordering::Relaxed) {
         if stdout.read_exact(&mut raw).is_err() {
             break;
         }
-        capture_times.note(crate::tx_tap::unix_us(), raw.len());
         acc.extend_from_slice(&raw);
         pacer.on_chunk(raw.len());
         let running = appsrc.current_running_time().map(|t| t.nseconds()).unwrap_or(0);
@@ -1149,15 +832,13 @@ fn feed_capture(
             if rel.slot != PaceSlot::Frame || acc.len() < FRAME_BYTES {
                 break;
             }
-            let capture_us = capture_times.first_time().unwrap_or(0);
             let mut frame = [0u8; FRAME_BYTES];
             frame.copy_from_slice(&acc[..FRAME_BYTES]);
             acc.drain(..FRAME_BYTES);
-            capture_times.consume(FRAME_BYTES);
             let pts = clock.pts_ns();
             let now_run = appsrc.current_running_time().map(|t| t.nseconds()).unwrap_or(0);
-            if pts > now_run.saturating_add(max_lead_ns) {
-                let wait = Duration::from_nanos(pts - now_run - max_lead_ns);
+            if pts > now_run.saturating_add(CAPTURE_MAX_LEAD_NS) {
+                let wait = Duration::from_nanos(pts - now_run - CAPTURE_MAX_LEAD_NS);
                 if wait.as_nanos() >= 5_000_000 {
                     tracing::info!(
                         wait_ns = wait.as_nanos() as u64,
@@ -1169,7 +850,6 @@ fn feed_capture(
                     break;
                 }
             }
-            crate::tx_tap::note_capture(appsrc.name().to_string(), capture_us, pts, FRAME_NS, &frame);
             match push_capture_chunk(&appsrc, &frame, pts, FRAME_NS) {
                 CapturePush::In => {}
                 CapturePush::Flushing => {
@@ -1177,7 +857,6 @@ fn feed_capture(
                     // доводит Playing не мгновенно. Выход здесь оставлял
                     // виртуальную карту без pw-record до нового SetFeeds.
                     acc.clear();
-                    capture_times.clear();
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
@@ -1238,54 +917,7 @@ impl Runner {
             let node = crate::pipeline::capture_node_name(target);
             runner.captures.push(MonitorCapture::start(src, &node)?);
         }
-        for zone in zones {
-            let Some(node) = zone.source.as_deref() else { continue };
-            let name = crate::pipeline::capture_appsrc_name(&zone.zone_id);
-            let src = runner
-                .pipeline
-                .by_name(&name)
-                .with_context(|| format!("tx pw: нет appsrc {name}"))?;
-            runner.monitors.push(ZoneMonitor {
-                zone_id: zone.zone_id.clone(),
-                node: node.to_string(),
-                capture: MonitorCapture::start(src, node)?,
-            });
-        }
         Ok(runner)
-    }
-
-    /// Монитор входит в микс зоны или выходит из него. Пейлоадер и line-in
-    /// остаются: новый RTP сбросил бы метки и колонка потеряла бы другие источники.
-    pub fn reconcile_monitors(&mut self, zones: &[ZoneEndpoints]) -> Result<()> {
-        crate::pipeline::reconcile_pw_monitors(&self.pipeline, zones)?;
-        let wanted: Vec<(String, String)> = zones
-            .iter()
-            .filter_map(|z| z.source.clone().map(|node| (z.zone_id.clone(), node)))
-            .collect();
-        self.monitors.retain(|monitor| {
-            let keep = wanted
-                .iter()
-                .any(|(id, node)| id == &monitor.zone_id && node == &monitor.node);
-            if !keep {
-                monitor.capture.shutdown();
-            }
-            keep
-        });
-        for (zone_id, node) in wanted {
-            if self.monitors.iter().any(|m| m.zone_id == zone_id) {
-                continue;
-            }
-            let src = self
-                .pipeline
-                .by_name(&crate::pipeline::capture_appsrc_name(&zone_id))
-                .with_context(|| format!("tx pw: нет appsrc зоны {zone_id}"))?;
-            self.monitors.push(ZoneMonitor {
-                zone_id,
-                node: node.clone(),
-                capture: MonitorCapture::start(src, &node)?,
-            });
-        }
-        Ok(())
     }
 
     /// Хвосты видов в том же пайплайне. pw-record пишет в appsrc хвоста,
@@ -1431,7 +1063,6 @@ impl Runner {
             rms: Arc::new(Mutex::new(RmsBook::default())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             captures: Vec::new(),
-            monitors: Vec::new(),
             feed_captures: Vec::new(),
             playback: None,
         }
@@ -1464,11 +1095,6 @@ impl Runner {
                 tracing::warn!("pw-record линии после Start: {e:#}");
             }
         }
-        for monitor in &self.monitors {
-            if let Err(e) = monitor.capture.resume() {
-                tracing::warn!(zone = %monitor.zone_id, "pw-record монитора после Start: {e:#}");
-            }
-        }
         for cap in &self.feed_captures {
             if let Err(e) = cap.capture.resume() {
                 tracing::warn!("pw-record вида после Start: {e:#}");
@@ -1484,9 +1110,6 @@ impl Runner {
         // заново уже на Playing.
         for capture in &self.captures {
             capture.shutdown();
-        }
-        for monitor in &self.monitors {
-            monitor.capture.shutdown();
         }
         for cap in &self.feed_captures {
             cap.capture.shutdown();
@@ -1850,14 +1473,7 @@ appl_ptr    : 313632\n";
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let handle = std::thread::spawn(move || {
-            feed_capture(
-                CaptureSource {
-                    inner: Zeros,
-                    pending: |_| 0,
-                },
-                src,
-                stop_thread,
-            );
+            feed_capture(Zeros, src, stop_thread);
         });
         std::thread::sleep(Duration::from_millis(80));
         assert!(
@@ -1872,25 +1488,6 @@ appl_ptr    : 313632\n";
         assert!(handle.is_finished(), "захват выходит по stop");
         let _ = handle.join();
         let _ = pipeline.set_state(gst::State::Null);
-    }
-
-    #[test]
-    fn pace_deadline_does_not_catch_up_in_a_burst() {
-        let period = Duration::from_millis(3);
-        let now = Instant::now();
-        let (wait, next) = pace_deadline(None, now, period);
-        assert!(wait.is_none());
-        assert_eq!(next, now + period);
-
-        let future = now + Duration::from_millis(2);
-        let (wait, next) = pace_deadline(Some(future), now, period);
-        assert_eq!(wait, Some(Duration::from_millis(2)));
-        assert_eq!(next, future + period);
-
-        let past = now - Duration::from_millis(10);
-        let (wait, next) = pace_deadline(Some(past), now, period);
-        assert!(wait.is_none(), "опоздавший срок не выплёвывает пачку");
-        assert_eq!(next, now + period);
     }
 
     #[test]
@@ -2099,16 +1696,10 @@ appl_ptr    : 313632\n";
                 Ok(n)
             }
         }
-        fn no_tail(_: &Bursts) -> usize {
-            0
-        }
         feed_capture(
-            CaptureSource {
-                inner: Bursts {
-                    left: CAPTURE_BYTES * quanta * per,
-                    in_burst: 0,
-                },
-                pending: no_tail,
+            Bursts {
+                left: CAPTURE_BYTES * quanta * per,
+                in_burst: 0,
             },
             src,
             Arc::new(AtomicBool::new(false)),
@@ -2202,17 +1793,11 @@ appl_ptr    : 313632\n";
                 Ok(n)
             }
         }
-        fn no_tail(_: &InstantBacklog) -> usize {
-            0
-        }
         // 200 кусков по 128 кадров = 102400 байт = 106 кадров по 5 мс и остаток.
         let started = Instant::now();
         feed_capture(
-            CaptureSource {
-                inner: InstantBacklog {
-                    left: CAPTURE_BYTES * 200,
-                },
-                pending: no_tail,
+            InstantBacklog {
+                left: CAPTURE_BYTES * 200,
             },
             tx.by_name("feed-virtual-hall")
                 .unwrap()
@@ -2331,16 +1916,10 @@ appl_ptr    : 313632\n";
                 Ok(n)
             }
         }
-        fn tail(src: &TwoQuanta) -> usize {
-            src.left
-        }
         feed_capture(
-            CaptureSource {
-                inner: TwoQuanta {
-                    left: CAPTURE_BYTES * 16,
-                    stalled: false,
-                },
-                pending: tail,
+            TwoQuanta {
+                left: CAPTURE_BYTES * 16,
+                stalled: false,
             },
             tx.by_name("feed-virtual-hall")
                 .unwrap()
