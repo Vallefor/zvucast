@@ -460,7 +460,7 @@ mod tests {
     fn spotify_sink_owns_its_quantum() {
         let props = sink_props("hall");
         assert!(props.contains("\"node.name\":\"zvucast-spotify-hall\""), "{props}");
-        assert!(props.contains("\"node.force-quantum\":240"), "{props}");
+        assert!(props.contains("\"node.force-quantum\":128"), "{props}");
         assert!(props.contains("\"node.virtual\":true"), "{props}");
         assert!(!props.contains("lock-quantum"), "{props}");
         assert!(!props.contains("node.latency"), "{props}");

@@ -150,7 +150,7 @@ fn rx_head(
         .property("name", "mix")
         .property("ignore-inactive-pads", true)
         .property("latency", gst::ClockTime::from_mseconds(2))
-        .property("output-buffer-duration", 5_000_000u64)
+        .property("output-buffer-duration", 2_666_666u64)
         .property_from_str("start-time-selection", "first")
         .build()?;
     let identity = ChannelMap::default();
@@ -964,8 +964,8 @@ fn feed_root_names(pipe: &gst::Pipeline) -> Vec<String> {
     names
 }
 
-const FEED_HOLD_NS: u64 = 20_000_000;
-const FEED_SINK_QUEUE_NS: u64 = 20_000_000;
+const FEED_HOLD_NS: u64 = 10_000_000;
+const FEED_SINK_QUEUE_NS: u64 = 10_000_000;
 
 fn attach_feed_tail(
     pipe: &gst::Pipeline,
@@ -976,21 +976,25 @@ fn attach_feed_tail(
     let kind = feed.kind.as_str();
     let tag = feed_tag(kind, &feed.zone_id);
     let src = live_appsrc(&feed_appsrc_name(kind, &feed.zone_id))?;
-    // Пачка кванта (~21 мс) должна дождаться своих меток. Leaky на два
-    // буфера выбрасывает её ещё до payloader. Дольше кванта очередь не
-    // копим: иначе затор из трубы становится слышимой задержкой.
+    // Очередь сглаживает краткий рывок планировщика; при udpsink sync=false
+    // и кванте 128 кадров (2.67 мс) держит не больше 10 мс.
     let hold = gst::ElementFactory::make("queue")
         .property("name", format!("fhold-{tag}"))
         .property("max-size-buffers", 0u32)
         .property("max-size-bytes", 0u32)
         .property("max-size-time", FEED_HOLD_NS)
         .build()?;
+    let tee = gst::ElementFactory::make("tee")
+        .property("name", format!("fmtee-{tag}"))
+        .build()?;
+    let chain = [&src, &hold, &tee];
+    pipe.add_many(chain)?;
+    gst::Element::link_many(chain)?;
+
+    // Level в стороне: F32LE и замер RMS не стоят на основном пути RTP.
+    let mlq = monitor_queue(format!("fmlq-{tag}"))?;
     let conv = gst::ElementFactory::make("audioconvert")
         .property("name", format!("fconv-{tag}"))
-        .build()?;
-    let res = gst::ElementFactory::make("audioresample")
-        .property("name", format!("fres-{tag}"))
-        .property("quality", 4i32)
         .build()?;
     let caps = gst::ElementFactory::make("capsfilter")
         .property("name", format!("fcaps-{tag}"))
@@ -999,15 +1003,6 @@ fn attach_feed_tail(
             gst::Caps::from_str("audio/x-raw,format=F32LE,rate=48000,channels=2")?,
         )
         .build()?;
-    let tee = gst::ElementFactory::make("tee")
-        .property("name", format!("fmtee-{tag}"))
-        .build()?;
-    let chain = [&src, &hold, &conv, &res, &caps, &tee];
-    pipe.add_many(chain)?;
-    gst::Element::link_many(chain)?;
-
-    // Level в стороне: сеть не должна глушить замер, и замер не должен держать RTP.
-    let mlq = monitor_queue(format!("fmlq-{tag}"))?;
     let lev = gst::ElementFactory::make("level")
         .property("name", feed_level_name(kind, &feed.zone_id))
         .build()?;
@@ -1016,10 +1011,11 @@ fn attach_feed_tail(
         .property("sync", false)
         .property("async", false)
         .build()?;
-    pipe.add_many([&mlq, &lev, &meter_sink])?;
+    pipe.add_many([&mlq, &conv, &caps, &lev, &meter_sink])?;
     tee.link(&mlq)?;
-    gst::Element::link_many([&mlq, &lev, &meter_sink])?;
+    gst::Element::link_many([&mlq, &conv, &caps, &lev, &meter_sink])?;
 
+    // Прямой путь RTP: S16LE → S16BE без F32LE и без audioresample.
     let pay_conv = gst::ElementFactory::make("audioconvert")
         .property("name", format!("fpayconv-{tag}"))
         .build()?;
@@ -1079,13 +1075,14 @@ fn attach_named_pay_tail(
             .property("max-size-time", FEED_SINK_QUEUE_NS)
             .build()?;
         // async=false: живой пайплайн иначе ждёт preroll этого сокета и
-        // оставляет appsrc в Paused. Кадры не выходят, level молчит.
+        // оставляет appsrc в Paused. sync=false: кадры уже отпейсированы
+        // PipeWire + FeedPacer, двойное ожидание PTS в udpsink лишь добавляет задержку.
         let sink = gst::ElementFactory::make("udpsink")
             .property("name", format!("fsink-{tag}-{index}"))
             .property("host", &ep.ip)
             .property("port", ep.port as i32)
             .property("qos-dscp", dscp as i32)
-            .property("sync", true)
+            .property("sync", false)
             .property("async", false)
             .property("socket", &gio_socket)
             .build()?;
@@ -1446,12 +1443,12 @@ mod tests {
     }
 
     #[test]
-    fn rx_pw_mixes_in_five_millisecond_blocks() {
+    fn rx_pw_mixes_in_quantum_blocks() {
         gst::init().unwrap();
         let c = cfg();
         let pipe = build_rx_pw_ports(&c, &ChannelMap::default(), &[c.port], &[], &mut LoopbackUdp).unwrap();
         let mix = pipe.by_name("mix").expect("mixer name=mix");
-        assert_eq!(mix.property::<u64>("output-buffer-duration"), 5_000_000);
+        assert_eq!(mix.property::<u64>("output-buffer-duration"), 2_666_666);
     }
 
     /// Живой L16 на порт колонки должен дойти до appsink. Зависший микшер
@@ -1811,9 +1808,11 @@ mod tests {
         assert_eq!(ports, vec![5004, 5010]);
         let hold = pipe.by_name("fhold-spotify-hall").expect("очередь хвоста");
         assert_eq!(hold.property::<u32>("max-size-buffers"), 0);
-        assert_eq!(hold.property::<u64>("max-size-time"), 20_000_000);
+        assert_eq!(hold.property::<u64>("max-size-time"), 10_000_000);
         let leaky = hold.property_value("leaky").serialize().expect("leaky");
         assert_ne!(leaky.as_str(), "downstream");
+        let fsink = pipe.by_name("fsink-spotify-hall-0").expect("udpsink хвоста");
+        assert!(!fsink.property::<bool>("sync"), "фид не тормозит повторно в udpsink");
 
         reconcile_feed_tails(&pipe, &[], 0, &mut LoopbackUdp).unwrap();
         assert!(pipe.by_name("feed-spotify-hall").is_none(), "пустой SetFeeds снимает хвост");

@@ -1395,7 +1395,7 @@ mod tests {
         let dump = r#"[
         {"id": 1, "type": "PipeWire:Interface:Node", "info": {"props": {
             "node.name": "zvucast-sendspin-hall", "media.class": "Audio/Sink",
-            "factory.name": "support.null-audio-sink", "node.force-quantum": 240
+            "factory.name": "support.null-audio-sink", "node.force-quantum": 128
         }}}
     ]"#;
         assert!(should_advertise(dump, "hall"));
@@ -1408,7 +1408,7 @@ mod tests {
         let present = r#"[
         {"id": 1, "type": "PipeWire:Interface:Node", "info": {"props": {
             "node.name": "zvucast-sendspin-hall", "media.class": "Audio/Sink",
-            "factory.name": "support.null-audio-sink", "node.force-quantum": 240
+            "factory.name": "support.null-audio-sink", "node.force-quantum": 128
         }}}
     ]"#;
         let failed: Result<&str, ()> = Err(());
@@ -1501,7 +1501,7 @@ mod tests {
     fn sendspin_sink_owns_its_quantum() {
         let props = sink_props("z1");
         assert!(props.contains("\"node.name\":\"zvucast-sendspin-z1\""), "{props}");
-        assert!(props.contains("\"node.force-quantum\":240"), "{props}");
+        assert!(props.contains("\"node.force-quantum\":128"), "{props}");
         assert!(props.contains("\"node.virtual\":true"), "{props}");
         assert!(!props.contains("lock-quantum"), "{props}");
         assert!(!props.contains("node.latency"), "{props}");

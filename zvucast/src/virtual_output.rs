@@ -31,9 +31,8 @@ pub fn monitor_name(zone_id: &str) -> String {
     format!("zvucast-{zone_id}-monitor")
 }
 
-/// Квант своего синка, кадры. 240 @ 48 кГц = 5 мс, один кадр провода.
-/// Через `node.latency` PipeWire округлил бы 240 вниз до 128.
-pub const SINK_QUANTUM: &str = "240";
+/// Квант своего синка, кадры. 128 @ 48 кГц = 2.67 мс, один кадр провода и один период HiFiBerry.
+pub const SINK_QUANTUM: &str = "128";
 
 /// Куда `pw-record` целится. `zvucast-…-monitor` — это монитор синка
 /// `zvucast-…`, не отдельный источник.
@@ -377,14 +376,14 @@ mod tests {
     fn sink_forces_its_own_quantum_and_does_not_lock_the_graph() {
         let sink = null_sink_props("zvucast-hall", "Zvucast: Зал", true);
         assert!(sink.contains("\"factory.name\":\"support.null-audio-sink\""), "{sink}");
-        assert!(sink.contains("\"node.force-quantum\":240"), "{sink}");
+        assert!(sink.contains("\"node.force-quantum\":128"), "{sink}");
         assert!(sink.contains("\"priority.session\":50"), "{sink}");
         assert!(sink.contains("\"session.suspend-timeout-seconds\":0"), "{sink}");
         assert!(!sink.contains("lock-quantum"), "{sink}");
         assert!(!sink.contains("node.latency"), "{sink}");
         assert!(!sink.contains("priority.driver"), "{sink}");
         assert!(!sink.contains("object.linger"), "{sink}");
-        assert_eq!(SINK_QUANTUM, "240");
+        assert_eq!(SINK_QUANTUM, "128");
     }
 
     #[test]
@@ -396,14 +395,14 @@ mod tests {
             args.windows(2).any(|pair| pair == ["--target", "zvucast-sendspin-hall"]),
             "{args:?}"
         );
-        assert!(args.windows(2).any(|pair| pair == ["--latency", "240"]), "{args:?}");
+        assert!(args.windows(2).any(|pair| pair == ["--latency", "128"]), "{args:?}");
         let props = args
             .windows(2)
             .find(|pair| pair[0] == "--properties")
             .map(|pair| pair[1].as_str())
             .unwrap_or("");
         assert!(props.contains("\"stream.capture.sink\":\"true\""), "{props}");
-        assert!(props.contains("\"node.latency\":\"240/48000\""), "{props}");
+        assert!(props.contains("\"node.latency\":\"128/48000\""), "{props}");
         assert!(props.contains("\"node.passive\":\"true\""), "{props}");
         assert!(props.contains("\"node.dont-fallback\":\"true\""), "{props}");
         assert!(props.contains("\"node.dont-move\":\"true\""), "{props}");
@@ -427,8 +426,8 @@ mod tests {
         let dump = r#"[
             {"id": 7, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "alsa_output.pci", "media.class": "Audio/Sink"}}},
             {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "zvucast", "media.class": "Audio/Sink", "factory.name": "support.null-audio-sink"}}},
-            {"id": 43, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "zvucast-hall", "media.class": "Audio/Sink", "factory.name": "support.null-audio-sink", "node.force-quantum": 240}}},
-            {"id": 45, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "zvucast-bed", "media.class": "Audio/Sink", "factory.name": "support.null-audio-sink", "node.force-quantum": "240"}}}
+            {"id": 43, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "zvucast-hall", "media.class": "Audio/Sink", "factory.name": "support.null-audio-sink", "node.force-quantum": 128}}},
+            {"id": 45, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "zvucast-bed", "media.class": "Audio/Sink", "factory.name": "support.null-audio-sink", "node.force-quantum": "128"}}}
         ]"#;
         assert!(!cable_ready(dump, "zvucast"));
         assert!(cable_ready(dump, "zvucast-hall"));

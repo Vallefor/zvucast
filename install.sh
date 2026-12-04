@@ -460,7 +460,7 @@ install_drops() {
   quantum=$(root_path /etc/pipewire/pipewire.conf.d/99-zvucast-quantum.conf)
   latency=$(root_path /etc/wireplumber/wireplumber.conf.d/99-zvucast-latency.conf)
   write_file "$quantum" <<'ZVUCAST_QUANTUM'
-# Do not lock the host clock globally. The 240-frame (5 ms) quantum is set
+# Do not lock the host clock globally. The 128-frame (2.67 ms) quantum is set
 # only on Zvucast's own null-sink via node.force-quantum. Each sound card
 # graph runs on its own period, locked to 48 kHz.
 context.properties = {

@@ -1,5 +1,8 @@
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 use std::io::Write;
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 use std::os::fd::{AsFd, AsRawFd};
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,12 +16,24 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
-/// Воспроизведение отдельными pw-play: запасной sink или по процессу на узел.
-/// pipewiresink в агенте этого не делает: в PAUSED он гасит поток, а ссылки
-/// на выход остаются active, и часы колонок встают, пока жив процесс.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct NativePlayer {
+    stream: super::pw_stream::PwPlay,
+    ring: Arc<super::pw_stream::SpscRing>,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type PlaySlot = NativePlayer;
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+type PlaySlot = Child;
+
+/// Воспроизведение в PipeWire: нативный `pw_stream` + lock-free ring (на x86_64/aarch64)
+/// или отдельный `pw-play` (на armv7). При паузе >200 мс поток закрывается,
+/// чтобы не держать висящие ссылки на колонки.
 pub(super) struct DesktopPlay {
     stop: Arc<AtomicBool>,
-    players: Vec<Arc<Mutex<Option<Child>>>>,
+    players: Vec<Arc<Mutex<Option<PlaySlot>>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -28,12 +43,12 @@ impl DesktopPlay {
             .dynamic_cast::<gst_app::AppSink>()
             .map_err(|_| anyhow::anyhow!("asink не appsink"))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let players = playback_slots(&route);
+        let players = play_slots(&route);
         let stop_thread = stop.clone();
         let players_thread = players.clone();
         let thread = std::thread::Builder::new()
             .name("zvucast-play".into())
-            .spawn(move || play_desktop(appsink, players_thread, stop_thread, route))
+            .spawn(move || play_desktop_live(appsink, players_thread, stop_thread, route))
             .context("поток воспроизведения")?;
         Ok(Self {
             stop,
@@ -45,7 +60,7 @@ impl DesktopPlay {
     pub(super) fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
         for slot in &self.players {
-            close_player(slot);
+            close_play_slot(slot);
         }
         if let Ok(mut slot) = self.thread.lock() {
             if let Some(thread) = slot.take() {
@@ -61,17 +76,101 @@ impl Drop for DesktopPlay {
     }
 }
 
-pub(super) fn playback_slots(route: &crate::inputs::PlaybackRoute) -> Vec<Arc<Mutex<Option<Child>>>> {
-    let count = match route {
+fn slot_count(route: &crate::inputs::PlaybackRoute) -> usize {
+    match route {
         crate::inputs::PlaybackRoute::Fallback => 1,
         crate::inputs::PlaybackRoute::Nodes(names) => names.len(),
-    };
-    (0..count).map(|_| Arc::new(Mutex::new(None))).collect()
+    }
 }
 
-pub(super) fn play_desktop(
+fn play_slots(route: &crate::inputs::PlaybackRoute) -> Vec<Arc<Mutex<Option<PlaySlot>>>> {
+    (0..slot_count(route))
+        .map(|_| Arc::new(Mutex::new(None)))
+        .collect()
+}
+
+fn resolve_target(sink_node: Option<&str>) -> Result<String> {
+    match sink_node {
+        Some(name) => {
+            if crate::inputs::is_virtual_sink_name(name) {
+                anyhow::bail!("виртуальный sink не цель воспроизведения");
+            }
+            Ok(name.to_string())
+        }
+        None => crate::pipeline::desktop_playback_target().context("нет sink кроме zvucast"),
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn write_play_slot(slot: &Mutex<Option<PlaySlot>>, bytes: &[u8], sink_node: Option<&str>) -> PushFate {
+    if bytes.is_empty() {
+        return PushFate::Written;
+    }
+    let Ok(mut guard) = slot.lock() else {
+        return PushFate::Dead;
+    };
+    if let Some(player) = guard.as_ref() {
+        if !player.stream.is_alive() {
+            return PushFate::Dead;
+        }
+        if player.ring.len() >= play_pipe_bytes() {
+            return PushFate::Early;
+        }
+        player.ring.write(bytes);
+        return PushFate::Written;
+    }
+    let target = match resolve_target(sink_node) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("pw-play: {e:#}");
+            return PushFate::Dead;
+        }
+    };
+    let ms = configured_play_ms();
+    let stock = play_stock_frames(ms);
+    apply_device_stock(&target, stock);
+    tracing::info!(
+        ms,
+        stock,
+        quantum = PLAY_QUANTUM,
+        target = %target,
+        "pw-play(native): запас колонки"
+    );
+    let ring = Arc::new(super::pw_stream::SpscRing::new());
+    ring.write(bytes);
+    match super::pw_stream::PwPlay::start(&target, ring.clone(), PLAY_QUANTUM) {
+        Ok(stream) => {
+            *guard = Some(NativePlayer { stream, ring });
+            PushFate::Written
+        }
+        Err(e) => {
+            tracing::warn!("pw-play(native): {e:#}");
+            PushFate::Dead
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn close_play_slot(slot: &Mutex<Option<PlaySlot>>) {
+    let taken = slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(player) = taken {
+        player.stream.shutdown();
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn write_play_slot(slot: &Mutex<Option<PlaySlot>>, bytes: &[u8], sink_node: Option<&str>) -> PushFate {
+    write_player(slot, bytes, sink_node)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn close_play_slot(slot: &Mutex<Option<PlaySlot>>) {
+    close_player(slot);
+}
+
+fn play_desktop_live(
     appsink: gst_app::AppSink,
-    players: Vec<Arc<Mutex<Option<Child>>>>,
+    players: Vec<Arc<Mutex<Option<PlaySlot>>>>,
     stop: Arc<AtomicBool>,
     route: crate::inputs::PlaybackRoute,
 ) {
@@ -85,10 +184,8 @@ pub(super) fn play_desktop(
     while !stop.load(Ordering::Relaxed) {
         if held.is_none() {
             let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(200)) else {
-                // Нет RTP — процесс не должен висеть suspended со ссылками.
-                // В Null try_pull возвращается сразу, без паузы это был бы пустой цикл.
                 for slot in &players {
-                    close_player(slot);
+                    close_play_slot(slot);
                 }
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
@@ -107,10 +204,10 @@ pub(super) fn play_desktop(
             crate::inputs::PlaybackRoute::Fallback => {
                 if let Some(slot) = players.first() {
                     if !held_done.first().copied().unwrap_or(true) {
-                        let fate = write_player(slot, bytes, None);
+                        let fate = write_play_slot(slot, bytes, None);
                         waiting = matches!(fate, PushFate::Early);
                         if !fate.alive() {
-                            close_player(slot);
+                            close_play_slot(slot);
                         }
                         if !waiting {
                             held_done[0] = true;
@@ -123,10 +220,10 @@ pub(super) fn play_desktop(
                     if held_done.get(index).copied().unwrap_or(true) {
                         continue;
                     }
-                    let fate = write_player(slot, bytes, Some(name.as_str()));
+                    let fate = write_play_slot(slot, bytes, Some(name.as_str()));
                     let early = matches!(fate, PushFate::Early);
                     if !fate.alive() {
-                        close_player(slot);
+                        close_play_slot(slot);
                     }
                     if early {
                         waiting = true;
@@ -143,17 +240,12 @@ pub(super) fn play_desktop(
         held = None;
     }
     for slot in &players {
-        close_player(slot);
+        close_play_slot(slot);
     }
 }
 
-/// Пишет буфер в stdin pw-play.
-///
-/// Мьютекс слота держится только на spawn и на дублирование дескриптора.
-/// Запись идёт в клон, уже без guard: процесс, который перестал читать,
-/// не блокирует остальные слоты и не мешает `DesktopPlay::shutdown` убить
-/// его. `false` — процесс умер, слот надо закрыть. Полный пайп — не смерть:
-/// лишний буфер сбрасывается, `pw-play` остаётся.
+/// Пишет буфер в stdin `pw-play` (fallback для armv7 и тестов).
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn write_player(slot: &Mutex<Option<Child>>, bytes: &[u8], sink_node: Option<&str>) -> PushFate {
     let owned = {
         let Ok(mut guard) = slot.lock() else {
@@ -191,17 +283,12 @@ pub(super) fn write_player(slot: &Mutex<Option<Child>>, bytes: &[u8], sink_node:
     push_playback(pipe, bytes)
 }
 
-/// Можно ли положить весь кусок, не раздувая пайп сверх запаса.
-///
-/// `queued` уже не меньше запаса — кусок ждёт, даже если ядро примет его.
-/// Выброс здесь и был щелчком. Свободного места меньше куска — тоже нельзя:
-/// хвост разрежет каналы.
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn playback_chunk_fits(queued: usize, free: usize, len: usize) -> bool {
     len > 0 && queued < play_pipe_bytes() && free >= len
 }
 
-/// Слот жив во всех ветках, кроме смерти процесса. Буфер мог не лечь,
-/// только если пайп ядра не вмещает его целиком.
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn push_playback(mut pipe: std::fs::File, bytes: &[u8]) -> PushFate {
     if bytes.is_empty() {
         return PushFate::Written;
@@ -223,9 +310,11 @@ pub(super) fn push_playback(mut pipe: std::fs::File, bytes: &[u8]) -> PushFate {
 
 pub(super) enum PushFate {
     Written,
+    #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     Dropped,
-    /// Запас пайпа уже набран. Байты не записаны, вызывающий повторит их.
+    /// Запас буфера уже набран. Байты не записаны, вызывающий повторит их.
     Early,
+    #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     Blocked,
     Dead,
 }
@@ -236,6 +325,7 @@ impl PushFate {
     }
 }
 
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn pipe_room(fd: &impl AsFd) -> Option<(usize, usize)> {
     let mut queued = 0;
     let raw = fd.as_fd().as_raw_fd();
@@ -250,11 +340,12 @@ pub(super) fn pipe_room(fd: &impl AsFd) -> Option<(usize, usize)> {
     Some((queued as usize, (size as usize).saturating_sub(queued as usize)))
 }
 
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn set_fd_nonblocking(fd: &impl std::os::fd::AsFd, nonblocking: bool) -> std::io::Result<()> {
     socket2::SockRef::from(fd).set_nonblocking(nonblocking)
 }
 
-/// В тестах проверяет, что слот уже отпущен, и может поставить запись на паузу.
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn probe_stdin_unlocked(_slot: &Mutex<Option<Child>>) {
     #[cfg(test)]
     {
@@ -283,16 +374,9 @@ thread_local! {
     pub(super) static STDIN_PAUSE: std::cell::Cell<Option<StdinPause>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn spawn_player(sink_node: Option<&str>) -> Result<Child> {
-    let target = match sink_node {
-        Some(name) => {
-            if crate::inputs::is_virtual_sink_name(name) {
-                anyhow::bail!("виртуальный sink не цель pw-play");
-            }
-            name.to_string()
-        }
-        None => crate::pipeline::desktop_playback_target().context("нет sink кроме zvucast")?,
-    };
+    let target = resolve_target(sink_node)?;
     let ms = configured_play_ms();
     let stock = play_stock_frames(ms);
     apply_device_stock(&target, stock);
@@ -313,6 +397,7 @@ fn spawn_player(sink_node: Option<&str>) -> Result<Child> {
         .context("pw-play не запустился")
 }
 
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn close_player(slot: &Mutex<Option<Child>>) {
     let Ok(mut guard) = slot.lock() else { return };
     let Some(mut child) = guard.take() else { return };
@@ -321,17 +406,16 @@ pub(super) fn close_player(slot: &Mutex<Option<Child>>) {
     let _ = child.wait();
 }
 
-
 /// Запас проигрывателя по умолчанию, миллисекунды.
 /// `ZVUCAST_PLAY_MS`: 40, 20 или 5, затем перезапуск агента.
-/// Глубина кольца карты и потолок пайпа перед `pw-play`. Граф не заперт.
+/// Глубина кольца карты и потолок буфера перед PipeWire. Граф не заперт.
 pub(super) const PLAY_MS_DEFAULT: u32 = 40;
-/// Пауза, пока пайп перед `pw-play` уже держит запас. Кусок не выбрасываем.
-const PLAY_PIPE_WAIT: Duration = Duration::from_millis(5);
+/// Пауза, пока буфер воспроизведения уже держит запас. 1 мс < 1 кванта (2.67 мс).
+const PLAY_PIPE_WAIT: Duration = Duration::from_millis(1);
 const PLAY_MS_MAX: u32 = 200;
-/// Период HiFiBerry. Кольцо карты считается этими квантами.
-/// `pw-play` просит тот же размер у группы карты и не ставит замок.
+/// Период HiFiBerry и квант воспроизведения PipeWire (128 кадров = 2.67 мс).
 const PLAY_QUANTUM: u32 = 128;
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) const PLAY_LATENCY: &str = "128";
 
 pub(super) fn play_ms(raw: Option<&str>) -> u32 {
@@ -357,6 +441,7 @@ pub(super) fn play_stock_frames(ms: u32) -> u32 {
     quanta.max(1) * PLAY_QUANTUM
 }
 
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 pub(super) fn player_args(target: &str) -> Vec<String> {
     [
         "--raw",
@@ -418,9 +503,7 @@ fn configured_play_ms() -> u32 {
     play_ms(std::env::var("ZVUCAST_PLAY_MS").ok().as_deref())
 }
 
-/// Сколько звука держим в пайпе перед `pw-play`, стерео s16, 48 кГц.
-/// Полный пайп ядра — десятки килобайт и сотни миллисекунд.
+/// Сколько звука держим в буфере перед PipeWire, стерео s16, 48 кГц.
 pub(super) fn play_pipe_bytes() -> usize {
     48_000 * 4 * configured_play_ms() as usize / 1_000
 }
-

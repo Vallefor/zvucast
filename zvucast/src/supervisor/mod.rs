@@ -1,5 +1,7 @@
 mod capture;
 mod play;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod pw_stream;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -832,7 +834,7 @@ appl_ptr    : 313632\n";
         .unwrap();
         let hold = tx.by_name("fhold-virtual-hall").unwrap();
         assert_eq!(hold.property::<u32>("max-size-buffers"), 0);
-        assert_eq!(hold.property::<u64>("max-size-time"), 20_000_000);
+        assert_eq!(hold.property::<u64>("max-size-time"), 10_000_000);
 
         let rows: Arc<Mutex<Vec<(Option<gst::ClockTime>, Option<gst::ClockTime>)>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -889,7 +891,7 @@ appl_ptr    : 313632\n";
         let total = CAPTURE_BYTES * quanta * per;
         let want = total / FRAME_BYTES;
         assert!(total % FRAME_BYTES < FRAME_BYTES);
-        assert_eq!(want, 34, "32768 байт — это 34 кадра по 5 мс и остаток");
+        assert_eq!(want, 64, "32768 байт — это 64 кадра по 128 сэмплов");
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && rows.lock().unwrap().len() < want {
             std::thread::sleep(Duration::from_millis(20));
@@ -992,7 +994,7 @@ appl_ptr    : 313632\n";
         let _ = tx.set_state(gst::State::Null);
         let total = CAPTURE_BYTES * 200;
         let want = total / FRAME_BYTES;
-        assert_eq!(want, 106);
+        assert_eq!(want, 200);
         assert!(
             got.len() == want,
             "кадры затора потерялись: {} из {want}",
@@ -1110,7 +1112,7 @@ appl_ptr    : 313632\n";
             Arc::new(AtomicBool::new(false)),
         );
         let want = (CAPTURE_BYTES * 16) / FRAME_BYTES;
-        assert_eq!(want, 8);
+        assert_eq!(want, 16);
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && rows.lock().unwrap().len() < want {
             std::thread::sleep(Duration::from_millis(20));
@@ -1122,15 +1124,15 @@ appl_ptr    : 313632\n";
             let step = pair[1].1.nseconds() - pair[0].1.nseconds();
             assert!(step >= FRAME_NS, "метки налегли: шаг {step}");
         }
-        // Восемь квантов до паузы — четыре кадра. Пятый выходит после 40 мс.
-        let stall_gap = got[4].0.saturating_duration_since(got[3].0);
+        // Восемь квантов до паузы — восемь кадров. Девятый выходит после 40 мс.
+        let stall_gap = got[8].0.saturating_duration_since(got[7].0);
         assert!(
             stall_gap >= Duration::from_millis(30),
             "пауза чтения не дошла до провода: {stall_gap:?}"
         );
         // Долг 40 мс меньше 100 мс, поэтому хвост, уже лежащий в чтении,
         // догоняется сразу, а не второй паузой.
-        let late = &got[4..];
+        let late = &got[8..];
         let span = late.last().unwrap().0.saturating_duration_since(late[0].0);
         assert!(
             span < Duration::from_millis(80),
