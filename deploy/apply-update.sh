@@ -15,12 +15,12 @@ stable=${ZVUCAST_STABLE_SECONDS:-20}
 observe=${ZVUCAST_OBSERVE_SECONDS:-45}
 poll=${ZVUCAST_POLL_SECONDS:-1}
 
-# Только скачанный бинарник. Скрипт bash ещё читает, пока пишет откат.
+# Remove only the downloaded binary; bash is still reading this script during rollback.
 trap 'rm -f -- "$file"' EXIT
 
 exec 9>"$lock"
 if ! flock -n 9; then
-  echo "уже обновляется" >&2
+  echo "already updating" >&2
   exit 2
 fi
 
@@ -52,8 +52,8 @@ rollback() {
 }
 
 write_status ok
-# Ненулевой restart не отпускаем в окно stable: прежний процесс всё ещё
-# active и иначе сошёл бы за новый бинарник.
+# Do not enter the stability window after a failed restart: the old process
+# would still report active and look like the new binary succeeded.
 if ! "$systemctl" restart zvucast-agent; then
   rollback
   exit 1

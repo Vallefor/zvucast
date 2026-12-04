@@ -1,16 +1,10 @@
-// Типы зеркалят Rust-структуры controller/registry (serde-имена как в Rust,
-// camelCase не используем).
+// Types mirror Rust structs in controller/registry (snake_case as in serde).
 
-import type { ZoneSource } from './zoneMap'
+import type { DeviceVolume } from './nodesView'
+import type { ChanSel, ChannelMap, ZoneSource } from './zoneMap'
 
-export type { ZoneSource } from './zoneMap'
-
-export type ChanSel = 'l' | 'r'
-
-export interface ChannelMap {
-  out_l: ChanSel | null
-  out_r: ChanSel | null
-}
+export type { DeviceVolume } from './nodesView'
+export type { ChanSel, ChannelMap, ZoneSource } from './zoneMap'
 
 export interface RoleTx {
   state: string
@@ -21,7 +15,6 @@ export interface RoleTx {
 export interface RoleRx {
   state: string
   dropped: number
-  rendered: number
   queue_ms: number
 }
 
@@ -32,7 +25,7 @@ export interface Telemetry {
   uptime_s: number
   capture_volume?: number | null
   playback_volume?: number | null
-  device_volumes?: { device: string; volume: number; card?: string; class?: string }[]
+  device_volumes?: DeviceVolume[]
 }
 
 export interface InputView {
@@ -42,8 +35,8 @@ export interface InputView {
   index: number
   name: string
   enabled: boolean
-  /** `l` / `r`, если канал включён и входит в стереопоток. */
-  stream: 'l' | 'r' | null
+  /** `l` / `r` when the channel is enabled and assigned to the stereo stream. */
+  stream: ChanSel | null
 }
 
 export interface SetupIssue {
@@ -56,17 +49,14 @@ export interface NodeView {
   node_id: string
   name: string
   display_name: string | null
-  channel_map: ChannelMap | null
   dup: boolean
   roles: string[]
   version: string
   target: string
   update_note: string | null
-  capture_device: string | null
-  playback_device: string | null
   ip: string
   online: boolean
-  /** `wifi` / `wired`. Старый агент поле не шлёт. */
+  /** `wifi` / `wired`. Older agents omit this field. */
   link?: 'wifi' | 'wired' | null
   telemetry: Telemetry | null
   dscp?: number
@@ -78,9 +68,25 @@ export interface NodeView {
   spotify?: boolean
   sendspin?: boolean
   setup?: SetupIssue[] | null
-  /** Линия gpiochip0. Нет поля или null — усилитель не включён. */
+  /** gpiochip0 line number; absent or null disables amplifier control. */
   amp_gpio?: number | null
-  /** Галочка «Инвертировать»: играет — low, молчит — high. */
+  /** Invert polarity: active-low while playing, high while idle. */
+  amp_invert?: boolean
+}
+
+export interface NodePatch {
+  display_name?: string | null
+  dscp?: number
+  inputs?: { id: string; name?: string; enabled?: boolean }[]
+  outputs?: { id: string; name?: string; enabled?: boolean }[]
+  virtual_output?: boolean
+  soloist_key?: string
+  spotify?: boolean
+  sendspin?: boolean
+  capture_volume?: number
+  playback_volume?: number
+  device_volumes?: DeviceVolume[]
+  amp_gpio?: number | null
   amp_invert?: boolean
 }
 
@@ -89,16 +95,12 @@ export interface MasterInfo {
   node_id: string | null
 }
 
-/// Зона как её видит фронт. `stolen` — node_id членов активной зоны, чей
-/// владелец в раскладке — другая зона (больший seq); у неактивных пуст.
 export interface ZoneView {
   id: string
   name: string
-  tx: string
   sources?: ZoneSource[]
   members: string[]
   active: boolean
-  seq: number
   silence_timeout_s: number
   silence_threshold_db: number
   jb_ms: number
@@ -112,7 +114,7 @@ export const api = {
   nodes: (): Promise<NodeView[]> => fetch('/api/nodes').then((r) => r.json()),
   release: (): Promise<{ version: string; assets: Record<string, { url: string; sha256: string }> }> =>
     fetch('/api/release').then((r) => r.json()),
-  // Проверка релиза без серверного кэша. Кнопка на странице узлов.
+  // Bypass server cache; triggered by the "Check for updates" button on Nodes.
   releaseFresh: async (): Promise<{ version: string; assets: Record<string, { url: string; sha256: string }> }> => {
     const r = await fetch('/api/release?fresh=1')
     if (!r.ok) throw new Error(String(r.status))
@@ -120,35 +122,16 @@ export const api = {
   },
   updateNode: (id: string) => fetch(`/api/nodes/${id}/update`, { method: 'POST' }),
   updateAll: () => fetch('/api/update-all', { method: 'POST' }),
+  startAll: () => fetch('/api/start-all', { method: 'POST' }),
+  stopAll: () => fetch('/api/stop-all', { method: 'POST' }),
   nodeCmd: (id: string, cmd: 'start' | 'stop') =>
     fetch(`/api/nodes/${id}/${cmd}`, { method: 'POST' }),
-  // display_name: null — сброс к системному имени (серийник из node_id).
-  patchNode: (id: string, body: {
-    display_name?: string | null
-    dscp?: number
-    inputs?: { id: string; name?: string; enabled?: boolean }[]
-    outputs?: { id: string; name?: string; enabled?: boolean }[]
-    virtual_output?: boolean
-    soloist_key?: string
-    spotify?: boolean
-    sendspin?: boolean
-    capture_volume?: number
-    playback_volume?: number
-    device_volumes?: { device: string; volume: number; card?: string; class?: string }[]
-    amp_gpio?: number | null
-    amp_invert?: boolean
-  }) =>
+  // display_name: null resets back to the node's system hostname.
+  patchNode: (id: string, body: NodePatch) =>
     fetch(`/api/nodes/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    }),
-  dscp: (): Promise<{ dscp: number }> => fetch('/api/dscp').then((r) => r.json()),
-  setDscp: (dscp: number) =>
-    fetch('/api/dscp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dscp }),
     }),
   master: (): Promise<MasterInfo> => fetch('/api/master').then((r) => r.json()),
   transfer: (node_id: string) =>
@@ -158,17 +141,14 @@ export const api = {
       body: JSON.stringify({ node_id }),
     }),
   zones: (): Promise<{ zones: ZoneView[] }> => fetch('/api/zones').then((r) => r.json()),
-  createZone: (body: { name: string; tx?: string; sources?: ZoneSource[]; members: string[] }) =>
+  createZone: (body: { name: string; sources?: ZoneSource[]; members: string[] }) =>
     fetch('/api/zones', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  // Ответы PATCH/пуск/стоп — ZoneView; фронту достаточно статуса, следующий
-  // poll всё равно перечитает views.
   patchZone: (id: string, body: {
     name?: string
-    tx?: string
     sources?: ZoneSource[]
     members?: string[]
     silence_timeout_s?: number

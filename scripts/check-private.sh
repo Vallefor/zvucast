@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Запрещённые подстроки приходят снаружи. В этом файле их нет.
+# Forbidden substrings are passed from outside; none are stored in this file.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 patterns=()
@@ -14,21 +14,30 @@ if [[ -f scripts/private-patterns.local ]]; then
   done < scripts/private-patterns.local
 fi
 if [[ ${#patterns[@]} -eq 0 ]]; then
-  echo "check-private: пустой список" >&2
+  echo "check-private: empty pattern list" >&2
   exit 1
 fi
-# Заголовки ключей собраны из кусков, чтобы сам скрипт не содержал целую строку.
+# Key headers are concatenated so this script does not contain the literal string.
 patterns+=("BEGIN OPENSSH PRIVATE ""KEY" "BEGIN RSA PRIVATE ""KEY")
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   mapfile -d '' files < <(git ls-files -z)
 else
-  mapfile -d '' files < <(find . -type f -not -path './target/*' -not -path './web/node_modules/*' -print0)
+  mapfile -d '' files < <(
+    find . -type f \
+      -not -path './.git/*' \
+      -not -path './target/*' \
+      -not -path './target-*/*' \
+      -not -path './dist/*' \
+      -not -path './.superpowers/*' \
+      -not -path '*/node_modules/*' \
+      -print0
+  )
 fi
 fail=0
 for p in "${patterns[@]}"; do
   [[ -z "$p" ]] && continue
   if grep -F -n -e "$p" "${files[@]}" >/dev/null; then
-    echo "запрещено: $p" >&2
+    echo "forbidden pattern found: $p" >&2
     grep -F -n -e "$p" "${files[@]}" >&2 || true
     fail=1
   fi

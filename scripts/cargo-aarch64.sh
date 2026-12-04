@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# cargo для aarch64 с sysroot Pi 4. ZVUCAST_RELEASE, если нужен, задаёт вызывающий.
+# Cargo wrapper for aarch64 cross-builds. Caller sets ZVUCAST_RELEASE if needed.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 sys="${PI4_SYSROOT:-$HOME/sysroots/pi4}"
 if [ ! -d "$sys/usr/lib/aarch64-linux-gnu" ]; then
-  echo "нет sysroot $sys — bash scripts/make-sysroot.sh user@pi4 \"$sys\"" >&2
+  echo "missing sysroot $sys — run: bash scripts/make-sysroot.sh user@board \"$sys\"" >&2
   exit 1
 fi
 

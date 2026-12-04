@@ -4,12 +4,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# v1 работает от root: AmbientCapabilities без User= действуют только от root
-# (CAP_SYS_TIME — подстройка PTP-часов, CAP_SYS_NICE — RT-приоритет gst).
-# Hardening (выделенный юзер + ограниченный набор capabilities) — Phase 3.
+# Runs as root for CAP_SYS_TIME and CAP_SYS_NICE.
 Environment=RUST_LOG=info
-# /etc/zvucast может отсутствовать на свежем узле — контроллер его не создаёт
-# (только claim-агента делает create_dir_all), поэтому директория — до старта.
+# Ensure /etc/zvucast exists on fresh nodes before the controller opens state.json.
 ExecStartPre=/usr/bin/mkdir -p /etc/zvucast
 ExecStart=/usr/local/bin/zvucast controller --listen 0.0.0.0:8080 --state /etc/zvucast/state.json
 Restart=always

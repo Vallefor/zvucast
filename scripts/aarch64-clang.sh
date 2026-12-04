@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# clang + lld как кросс-компилятор aarch64. Sysroot — копия платы
-# ($PI4_SYSROOT или ~/sysroots/pi4), не тулчейн в /usr.
+# clang + lld wrapper for aarch64 cross-compilation against a board sysroot
+# ($PI4_SYSROOT or ~/sysroots/pi4).
 set -euo pipefail
 
 sys="${PI4_SYSROOT:-$HOME/sysroots/pi4}"
 if [ ! -d "$sys/usr/lib/aarch64-linux-gnu" ]; then
-  echo "нет sysroot $sys" >&2
+  echo "missing sysroot: $sys" >&2
   exit 1
 fi
 

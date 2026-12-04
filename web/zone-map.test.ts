@@ -78,15 +78,8 @@ test('откат к поллу во время сохранения всё ра�
 })
 
 test('окно каналов одной фразой читается слева направо', () => {
-  const feed = [{ kind: 'spotify' as const, node_id: 'pc' }]
-  const line = [{ kind: 'line' as const, node_id: 'pc' }]
-  const both = [...line, ...feed]
-  const en = 'Sound comes from the left. The output that plays it is on the right.'
-  const ru = 'Слева — откуда звук. Справа — выход, который его играет.'
-  for (const list of [feed, line, both, [] as typeof feed]) {
-    assert.equal(channelMapLead(list), en)
-    assert.equal(channelMapLead(list, 'ru'), ru)
-  }
+  assert.equal(channelMapLead(), 'Sound comes from the left. The output that plays it is on the right.')
+  assert.equal(channelMapLead('ru'), 'Слева — откуда звук. Справа — выход, который его играет.')
 })
 
 test('поменять стороны меняет оба выхода одним объектом', () => {
@@ -100,17 +93,17 @@ test('подписи вида короткие, выбор хозяина с и�
   assert.equal(feedChannelLabel('spotify', 'l', 'ru'), 'Spotify (левый)')
   assert.equal(feedChannelLabel('virtual', 'r'), 'Virtual speaker (right)')
   assert.equal(feedChannelLabel('virtual', 'r', 'ru'), 'Виртуальная колонка (правый)')
-  assert.equal(feedChoiceLabel('pi4-tx', 'sendspin'), 'Sendspin — pi4-tx')
-  assert.equal(feedChoiceLabel('pi4-tx', 'virtual', 'ru'), 'Виртуальная колонка — pi4-tx')
-  assert.equal(sourceMapKey({ kind: 'line', node_id: 'pi4-tx' }), 'pi4-tx')
+  assert.equal(feedChoiceLabel('studio-tx', 'sendspin'), 'Sendspin — studio-tx')
+  assert.equal(feedChoiceLabel('studio-tx', 'virtual', 'ru'), 'Виртуальная колонка — studio-tx')
+  assert.equal(sourceMapKey({ kind: 'line', node_id: 'studio-tx' }), 'studio-tx')
   assert.equal(sourceMapKey({ kind: 'spotify', node_id: 'pc' }), 'spotify:pc')
   const next = selectFeed(
-    [{ kind: 'line', node_id: 'pi4-tx' }, { kind: 'spotify', node_id: 'pc' }],
+    [{ kind: 'line', node_id: 'studio-tx' }, { kind: 'spotify', node_id: 'pc' }],
     'spotify',
     'pi',
   )
   assert.deepEqual(next, [
-    { kind: 'line', node_id: 'pi4-tx' },
+    { kind: 'line', node_id: 'studio-tx' },
     { kind: 'spotify', node_id: 'pi' },
   ])
 })

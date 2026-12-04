@@ -31,7 +31,7 @@ const Ctx = createContext<UiApi | null>(null)
 
 export function useUi(): UiApi {
   const v = useContext(Ctx)
-  if (!v) throw new Error('useUi вне UiProvider')
+  if (!v) throw new Error('useUi outside UiProvider')
   return v
 }
 
@@ -112,7 +112,7 @@ export function UiProvider({ children }: { children: ReactNode }) {
             <p>{dialog.body}</p>
             <div className="row">
               <button type="button" className="btn btn-ghost" onClick={() => close(false)}>
-                {dialog.cancelLabel ?? t('dialog.cancel')}
+                {dialog.cancelLabel ?? t('common.cancel')}
               </button>
               <button
                 type="button"

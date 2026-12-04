@@ -118,12 +118,14 @@ The page lists every node the controller knows, and how many are online. **Setti
 - **Inputs** are capture channels. Enable the line input, microphone, or USB input that this board should send.
 - **Outputs** are playback channels. Enable the DAC, USB card, or other output that should speak for a zone.
 - **Volume** sets capture level (**Capture**) and playback level (**Playback**). A device can also have its own level.
+- **DSCP** sets the DiffServ QoS value (`0`–`63`, default `40` / CS5) stamped on outgoing audio packets from this transmitter.
+- **Amplifier** drives a Raspberry Pi GPIO line (`gpiochip0`, lines `2`–`27`) high while the node plays and low after silence (or inverted when **Invert** is checked).
 - **Virtual speaker** creates the virtual output. Add it to a zone before an application can play to `Zvucast: <zone>`.
 - **Spotify** starts Soloist on this machine while the box is checked. **Spotify key** is the key. Soloist has to be installed.
 - **Sendspin** announces this machine to Sendspin servers while the box is checked.
 - **Make master** moves the panel to this machine and stops the controller on the old one. The page shows the new address if the browser does not follow.
 - **Start** and **Stop** start and stop this node. **Start all** and **Stop all** do that for every node.
-- **Update** installs the latest release on this machine. **Update all** does it for every machine. The page checks GitHub Releases while it is open. Nodes do not upgrade themselves in the background.
+- **Check for updates**, **Update**, and **Update all** check GitHub Releases on demand and install the latest release on one or all machines. Nodes do not upgrade themselves in the background.
 
 Clearing the virtual output, Spotify, or Sendspin on a node removes that source from every zone.
 
@@ -149,8 +151,10 @@ The machines need to see each other's broadcasts. Ethernet and Wi-Fi both work. 
 | Port | Use |
 |---|---|
 | TCP 8080 | The panel, and the connection from each node to the controller |
+| TCP 8081 | Agent emergency master-claim page (active while no controller is reachable) |
 | UDP 5005 | Discovery. Nodes ask who the controller is, and the controller answers. |
 | UDP 5004–5130, even ports | Audio. One port per stream, up to 64 streams. |
+| UDP 5353 | mDNS service announcements for Sendspin and Spotify Soloist |
 | UDP 319 and 320 | Clock sync between the nodes |
 
 ## Configuration

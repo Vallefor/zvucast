@@ -1684,7 +1684,7 @@ mod tests {
         // GET / — страница «мастер не найден»
         let (status, body) = http(port, "GET", "/").await;
         assert_eq!(status, 200);
-        assert!(body.contains("Мастер не найден"), "страница: {body}");
+        assert!(body.contains("Master not found"), "страница: {body}");
 
         // GET /api/master/status → ws_connected=false
         let (status, body) = http(port, "GET", "/api/master/status").await;

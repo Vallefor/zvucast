@@ -235,7 +235,6 @@ export function sourceMapKey(source: ZoneSource): string {
 
 /// Подпись окна «Каналы». Окно уже открыто на одну зону, поэтому линия,
 /// вид и пустой список читаются одной фразой.
-export function channelMapLead(sources: readonly ZoneSource[], lang: Lang = 'en'): string {
-  void sources
+export function channelMapLead(lang: Lang = 'en'): string {
   return translate(lang, 'map.lead')
 }

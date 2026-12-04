@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { api, InputView, MasterInfo, NodeView } from '../api'
+import { api, type DeviceVolume, type InputView, type MasterInfo, type NodePatch, type NodeView } from '../api'
 import { channelCount, type MessageKey, type Translate } from '../i18n'
 import { useI18n } from '../locale'
 import { addableDevices, deviceVolume, enableDevice, flowDevices, groupDevices, isPlaying, settleCommands, showStartAll, showStopAll, showVolumeSlider, transport, volumeFromPercent, volumePercent, type PendingCommand } from '../nodesView'
@@ -269,7 +269,7 @@ function ChanEditor({
   title: string
   empty: string
   rows: InputView[]
-  volumes: { device: string; volume: number; card?: string; class?: string }[] | null | undefined
+  volumes: DeviceVolume[] | null | undefined
   drafts: Record<string, number>
   onVolume: (key: string, percent: number) => void
   onPatch: (id: string, next: Partial<InputView>) => void
@@ -287,12 +287,15 @@ function ChanEditor({
       <div className="node-flow-label">{title}</div>
       {rows.length === 0 && <p className="lede">{empty}</p>}
       <div className="node-bus">
-        {shown.map((group) => (
+        {shown.map((group) => {
+          const vol = deviceVolume(volumes, group.key, group.name, kind)
+          const pct = vol != null ? (drafts[`${kind}:${group.key}`] ?? volumePercent(vol.volume)) : null
+          return (
           <div key={group.key} className="flow-port">
             {kind === 'out' && <span className="flow-stub" aria-hidden="true" />}
             <div className="chan-pick">
               <span className="chan-pick-name" title={group.name}>{group.name}</span>
-              {deviceVolume(volumes, group.key, group.name, kind) != null && (
+              {pct != null && (
                 <label className="chan-volume">
                   <input
                     type="range"
@@ -300,10 +303,10 @@ function ChanEditor({
                     max={150}
                     step={1}
                     aria-label={t('chan.volume', { name: group.name })}
-                    value={drafts[`${kind}:${group.key}`] ?? volumePercent(deviceVolume(volumes, group.key, group.name, kind)?.volume ?? 0)}
+                    value={pct}
                     onChange={(e) => onVolume(`${kind}:${group.key}`, Number(e.target.value))}
                   />
-                  <b className="num">{drafts[`${kind}:${group.key}`] ?? volumePercent(deviceVolume(volumes, group.key, group.name, kind)?.volume ?? 0)}%</b>
+                  <b className="num">{pct}%</b>
                 </label>
               )}
               {group.rows.map((row) => (
@@ -325,7 +328,8 @@ function ChanEditor({
             </div>
             {kind === 'in' && <span className="flow-stub" aria-hidden="true" />}
           </div>
-        ))}
+          )
+        })}
       </div>
       {addable.length > 0 && (
         <>
@@ -407,21 +411,7 @@ function NodeSettings({
 
   const save = () => {
     if (savingRef.current) return
-    const body: {
-      display_name: string | null
-      dscp?: number
-      inputs?: { id: string; name: string; enabled: boolean }[]
-      outputs?: { id: string; name: string; enabled: boolean }[]
-      virtual_output?: boolean
-      soloist_key?: string
-      spotify?: boolean
-      sendspin?: boolean
-      capture_volume?: number
-      playback_volume?: number
-      device_volumes?: { device: string; volume: number; card?: string; class?: string }[]
-      amp_gpio?: number | null
-      amp_invert?: boolean
-    } = { display_name: name.trim() || null }
+    const body: NodePatch = { display_name: name.trim() || null }
     if (isTx) {
       const n = Number(dscp)
       if (!Number.isInteger(n) || n < 0 || n > 63) {
@@ -445,7 +435,7 @@ function NodeSettings({
     if (captureShown) body.capture_volume = volumeFromPercent(capturePct)
     if (playbackShown) body.playback_volume = volumeFromPercent(playbackPct)
     if (perDevice) {
-      const device_volumes: { device: string; volume: number; card?: string; class?: string }[] = []
+      const device_volumes: DeviceVolume[] = []
       const take = (kind: 'in' | 'out', list: InputView[]) => {
         for (const group of groupDevices(list)) {
           if (!group.rows.some((row) => row.enabled)) continue
@@ -760,6 +750,7 @@ export default function Nodes() {
   const [cmd, setCmd] = useState<Record<string, PendingCommand>>({})
   const [posting, setPosting] = useState<Record<string, true>>({})
   const [checking, setChecking] = useState(false)
+  const [updatingAll, setUpdatingAll] = useState(false)
   const cmdRef = useRef(cmd)
   const postingRef = useRef(posting)
   const toldLate = useRef(new Set<string>())
@@ -924,29 +915,35 @@ export default function Nodes() {
   }
 
   const updateAll = async () => {
-    let response: Response
+    if (updatingAll) return
+    setUpdatingAll(true)
     try {
-      response = await api.updateAll()
-    } catch (e) {
-      console.error(e)
-      toast(t('toast.noLink', { what: t('nodes.updateWhat') }))
-      return
+      let response: Response
+      try {
+        response = await api.updateAll()
+      } catch (e) {
+        console.error(e)
+        toast(t('toast.noLink', { what: t('nodes.updateWhat') }))
+        return
+      }
+      if (!response.ok) {
+        toast(`${t('nodes.updateWhat')}: HTTP ${response.status}`)
+        return
+      }
+      let ids: string[] = []
+      try {
+        const body: unknown = await response.json()
+        if (Array.isArray(body)) ids = body.filter((id): id is string => typeof id === 'string')
+      } catch (e) {
+        console.error(e)
+      }
+      await pinInstalled(ids)
+    } finally {
+      setUpdatingAll(false)
     }
-    if (!response.ok) {
-      toast(`${t('nodes.updateWhat')}: HTTP ${response.status}`)
-      return
-    }
-    let ids: string[] = []
-    try {
-      const body: unknown = await response.json()
-      if (Array.isArray(body)) ids = body.filter((id): id is string => typeof id === 'string')
-    } catch (e) {
-      console.error(e)
-    }
-    await pinInstalled(ids)
   }
 
-  const versionCell = (n: NodeView, compact = false) => {
+  const versionCell = (n: NodeView) => {
     const assetPresent = release != null && Object.prototype.hasOwnProperty.call(release.assets, n.target)
     const kind = release
       ? offer(n.online, n.target, n.version, release.version, assetPresent)
@@ -970,7 +967,6 @@ export default function Nodes() {
         {kind === 'missing' && <span>{t('nodes.noAsset')}</span>}
         {(kind === 'ready' || phase.updating) && (
           <Button
-            className={compact ? 'btn-compact' : undefined}
             busy={phase.updating || Boolean(posting[n.node_id])}
             onClick={() => updateOne(n)}
           >
@@ -1025,18 +1021,18 @@ export default function Nodes() {
         </div>
         <div className="toolbar">
           {showStartAll(presence) && (
-            <Button variant="primary" onClick={() => void run(fetch('/api/start-all', { method: 'POST' }), t('nodes.startAllWhat'))}>
+            <Button variant="primary" onClick={() => void run(api.startAll(), t('nodes.startAllWhat'))}>
               {t('nodes.startAll')}
             </Button>
           )}
           {showStopAll(presence) && (
-            <Button onClick={() => void run(fetch('/api/stop-all', { method: 'POST' }), t('nodes.stopAllWhat'))}>
+            <Button onClick={() => void run(api.stopAll(), t('nodes.stopAllWhat'))}>
               {t('nodes.stopAll')}
             </Button>
           )}
           <Button busy={checking} onClick={checkRelease}>{t('nodes.checkUpdates')}</Button>
           {release && <span className="num">{t('nodes.releaseFound', { version: release.version })}</span>}
-          <Button onClick={() => void updateAll()}>{t('nodes.updateAll')}</Button>
+          <Button busy={updatingAll} onClick={() => void updateAll()}>{t('nodes.updateAll')}</Button>
         </div>
       </div>
 

@@ -4,13 +4,12 @@ After=network-online.target sound.target
 Wants=network-online.target
 
 [Service]
-# v1 работает от root: AmbientCapabilities без User= действуют только от root
-# (CAP_SYS_TIME — подстройка PTP-часов, CAP_SYS_NICE — RT-приоритет gst).
-# Hardening (выделенный юзер + ограниченный набор capabilities) — Phase 3.
+# Runs as root so CAP_SYS_TIME (PTP clock steering) and CAP_SYS_NICE
+# (real-time GStreamer priority) are available without a dedicated service user.
 Environment=RUST_LOG=info
-# PipeWire слушает в сессии пользователя, не в системной. uid на платах и на PC — 1000.
+# PipeWire runs in the user session (default uid 1000).
 Environment=XDG_RUNTIME_DIR=/run/user/1000
-# Запас проигрывателя, мс. 40, 20 или 5 — правка и перезапуск агента, без пересборки.
+# Playback ring buffer target in ms (e.g. 40, 20, or 5); restart agent to apply.
 Environment=ZVUCAST_PLAY_MS=40
 ExecStart=/usr/local/bin/zvucast agent --config /etc/zvucast.toml
 Restart=always

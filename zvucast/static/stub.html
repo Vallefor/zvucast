@@ -1,46 +1,46 @@
-<!doctype html><meta charset="utf-8"><title>Zvucast — мастер не найден</title>
+<!doctype html><meta charset="utf-8"><title>Zvucast — Master not found</title>
 <style>
  body{font:14px system-ui;margin:2em;max-width:40em}
  #msg{margin:1em 0;padding:.6em 1em;border:1px solid #ccc;border-radius:6px}
  button{font-size:14px;padding:.4em 1em}
 </style>
 <h1>Zvucast</h1>
-<h2>Мастер не найден</h2>
-<p>Агент работает, но контроллер (мастер) в сети не обнаружен.</p>
-<div id="msg">Проверяю статус…</div>
-<button id="claim" onclick="claim()">Стать мастером</button>
+<h2>Master not found</h2>
+<p>The agent is running, but no controller (master) was found on the network.</p>
+<div id="msg">Checking status…</div>
+<button id="claim" onclick="claim()">Become master</button>
 <script>
-// Страница агента :8081 — видна, пока ws_client не подключился к мастеру.
-// Статус поллим: ws_connected=true — мастер появился, claim больше не нужен.
+// Agent emergency page (:8081) shown while ws_client is not connected to a master.
+// Poll status: once ws_connected=true, a master is online and claim is no longer needed.
 function msg(t){ document.getElementById('msg').textContent = t; }
 async function status(){
  try{
   const r = await fetch('/api/master/status');
   const j = await r.json();
   if(j.ws_connected){
-   msg('Мастер найден — контроллер доступен, эта страница больше не нужна.');
+   msg('Master found — the controller is reachable, this page is no longer needed.');
    document.getElementById('claim').disabled = true;
   } else {
-   msg('Мастер не найден. Можно назначить этот узел мастером.');
+   msg('Master not found. You can promote this node to master.');
   }
- }catch(e){ msg('Статус недоступен: ' + e); }
+ }catch(e){ msg('Status unavailable: ' + e); }
 }
 async function claim(){
- msg('Запрос на передачу роли мастера…');
+ msg('Requesting master role…');
  document.getElementById('claim').disabled = true;
  try{
   const r = await fetch('/api/master/claim', {method:'POST'});
   if(r.status === 409){
-   msg('Мастер уже жив — claim отклонён.');
+   msg('A master is already online — claim rejected.');
    document.getElementById('claim').disabled = true;
   } else if(r.ok){
-   msg('Контроллер запускается… обновите страницу через несколько секунд.');
+   msg('Starting controller… reload this page in a few seconds.');
   } else {
-   msg('Ошибка claim: HTTP ' + r.status);
+   msg('Claim failed: HTTP ' + r.status);
    document.getElementById('claim').disabled = false;
   }
  }catch(e){
-  msg('Ошибка сети: ' + e);
+  msg('Network error: ' + e);
   document.getElementById('claim').disabled = false;
  }
 }

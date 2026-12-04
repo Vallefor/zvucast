@@ -1,6 +1,9 @@
 /target/
+/target-*/
 .worktrees/
+.superpowers/
 dist/
+node_modules/
 !web/dist/
 !web/dist/index.html
 web/dist/assets/

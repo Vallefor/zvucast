@@ -278,7 +278,7 @@ upd=$(awk '/^update$/{print NR; exit}' "$work/apt.log")
 inst=$(awk '/^install /{print NR; exit}' "$work/apt.log")
 [[ -n "$upd" && -n "$inst" && "$upd" -lt "$inst" ]]
 [[ ! -s "$work/pacman.log" ]]
-grep -q 'iw dev wlan0 set power_save off' "$work/sudo.log"
+grep -q 'iw dev .* set power_save off' "$work/sudo.log"
 [[ ! -e "$work/boot/firmware/config.txt" ]]
 [[ ! -e "$work/boot/config.txt" ]]
 grep -q 'playback board: none' "$work/main.out"
@@ -353,7 +353,7 @@ sy=$(awk '/^-Sy /{print NR; exit}' "$work/pacman.log")
 inst=$(awk '/^-S /{print NR; exit}' "$work/pacman.log")
 [[ -n "$sy" && -n "$inst" && "$sy" -lt "$inst" ]]
 [[ ! -s "$work/apt.log" ]]
-grep -q 'iw dev wlan0 set power_save off' "$work/sudo.log"
+grep -q 'iw dev .* set power_save off' "$work/sudo.log"
 
 clean_logs
 set +e

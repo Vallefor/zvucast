@@ -496,7 +496,7 @@ function ZoneCard({
       )}
       {popup === 'channels' && (
         <Popup title={t('zones.channels')} wide onClose={() => setPopup(null)}>
-          <p>{channelMapLead(sources, lang)}</p>
+          <p>{channelMapLead(lang)}</p>
           {effective.length === 0 && <p>{t('zones.addSpeakerFirst')}</p>}
           {effective.map((id) => {
             const n = byId.get(id)

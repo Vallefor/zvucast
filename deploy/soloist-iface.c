@@ -1,6 +1,7 @@
-/* Soloist кладёт в mDNS первый попавшийся локальный адрес. На машине с
- * Docker это 172.17.0.1, и приложение Spotify в LAN такой колонки не видит.
- * ZV_IFACE — имя интерфейса из sync_interface: остальные адреса прячем.
+/* Soloist advertises the first local address it finds over mDNS. On hosts
+ * with Docker this is often 172.17.0.1, making the Spotify Connect speaker
+ * unreachable on the LAN. Setting ZV_IFACE to sync_interface hides all other
+ * interfaces from getifaddrs(3).
  */
 #define _GNU_SOURCE
 #include <ifaddrs.h>

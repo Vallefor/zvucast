@@ -460,32 +460,29 @@ install_drops() {
   quantum=$(root_path /etc/pipewire/pipewire.conf.d/99-zvucast-quantum.conf)
   latency=$(root_path /etc/wireplumber/wireplumber.conf.d/99-zvucast-latency.conf)
   write_file "$quantum" <<'ZVUCAST_QUANTUM'
-# Часы машины не запираем. Квант 240 кадров, 5 мс, стоит только на
-# своём null-sink (node.force-quantum). Граф карты живёт на периоде
-# этой карты. Частота одна: 48 кГц.
+# Do not lock the host clock globally. The 240-frame (5 ms) quantum is set
+# only on Zvucast's own null-sink via node.force-quantum. Each sound card
+# graph runs on its own period, locked to 48 kHz.
 context.properties = {
     default.clock.rate = 48000
     default.clock.allowed-rates = [ 48000 ]
 }
 ZVUCAST_QUANTUM
   write_file "$latency" <<'ZVUCAST_LATENCY'
-# Граф машины не заперт в один квант. Период карты — её кольцо, не цикл
-# всего PipeWire. Квант захвата, 240 кадров, задаёт свой синк, не этот
-# файл. Запас колонки — целое число периодов HiFiBerry в кольце карты.
-# HiFiBerry ест период 256. 20 периодов — кольцо 5120 кадров, около
-# 107 мс. headroom в файле 1920; агент при старте плеера ставит запас
-# сам (40 мс → 2048 кадров, 8 квантов): пропуск пробуждения доигрывает его.
-# USB Audio CODEC (PCM2902, full speed) отдаёт звук пакетами по 1 мс,
-# 48 кадров. Период 128 — не целое число пакетов, в динамике сплошной
-# хрип. Кодеку оставляем batch и период 960 (20 мс, ровно 20 пакетов).
-# Batch режет период пополам: в железе период 480 и кольцо
-# period-num×480. Четыре периода — это 40 мс на всё кольцо, запас
-# около 40 мс упирается в край и плата снова вставляет тишину.
-# 16 периодов дают кольцо около 160 мс, этот запас в нём помещается.
-# bcm2835 Headphones — ШИМ через mailbox VideoCore. Период 128 и
-# disable-batch оставляют в кольце доли кванта, прошивка забирает
-# звук пачками: delay уходит в минус, sink копит xrun. В наушниках
-# это сплошной хрип. Выход не для боя — буфер как у медленной карты.
+# Do not lock the host graph to a single quantum. Each card's period governs
+# its own ALSA ring buffer, while the 240-frame capture quantum lives on
+# Zvucast's null-sink.
+#
+# HiFiBerry DAC (I2S): period 128, 20 periods = 2560 frames (~53 ms ring).
+# Default headroom is 1920 frames (40 ms = 15 quanta); the agent also applies
+# ZVUCAST_PLAY_MS dynamically on player startup.
+#
+# USB Audio CODEC (PCM2902, full-speed USB): 1 ms (48-frame) isochronous
+# packets. Period 128 is not a multiple of 48 and crackles, so keep batching
+# enabled with period 960 (20 ms, 20 packets) and 16 periods (~160 ms ring).
+#
+# bcm2835 Headphones (PWM via VideoCore mailbox): small disable-batch periods
+# starve the firmware and produce continuous xruns; give it a generous buffer.
 monitor.alsa.rules = [
   {
     matches = [
@@ -526,7 +523,7 @@ monitor.alsa.rules = [
     ]
     actions = {
       update-props = {
-        api.alsa.period-size = 256
+        api.alsa.period-size = 128
         api.alsa.period-num = 20
         api.alsa.headroom = 1920
         api.alsa.disable-batch = true
@@ -579,10 +576,19 @@ install_session() {
 }
 
 install_wifi() {
-  local conf unit line name type
-  # The unit turns power save off on the next boot. wlan0 still has it on
-  # now, and PTP and RTP on that interface break until this runs.
-  as_root iw dev wlan0 set power_save off || true
+  local conf unit line name type wpath found_wifi=0
+  # The unit turns power save off on the next boot. Active Wi-Fi interfaces
+  # still have it on now, and PTP/RTP break until it is disabled.
+  for wpath in /sys/class/net/*/wireless; do
+    [[ -e "$wpath" ]] || continue
+    found_wifi=1
+    name=${wpath%/wireless}
+    name=${name##*/}
+    as_root iw dev "$name" set power_save off || true
+  done
+  if [[ "$found_wifi" -eq 0 ]]; then
+    as_root iw dev wlan0 set power_save off || true
+  fi
   conf=$(root_path /etc/NetworkManager/conf.d/wifi-powersave-off.conf)
   write_file "$conf" <<'EOF'
 [connection]
@@ -609,7 +615,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'for path in /sys/class/net/wlan*; do [ -e "$path" ] || continue; name=${path##*/}; iw dev "$name" set power_save off || true; done'
+ExecStart=/bin/sh -c 'for path in /sys/class/net/*/wireless; do [ -e "$path" ] || continue; name=${path%/wireless}; name=${name##*/}; iw dev "$name" set power_save off || true; done'
 
 [Install]
 WantedBy=multi-user.target
@@ -681,13 +687,12 @@ After=network-online.target sound.target
 Wants=network-online.target
 
 [Service]
-# v1 работает от root: AmbientCapabilities без User= действуют только от root
-# (CAP_SYS_TIME — подстройка PTP-часов, CAP_SYS_NICE — RT-приоритет gst).
-# Hardening (выделенный юзер + ограниченный набор capabilities) — Phase 3.
+# Runs as root so CAP_SYS_TIME (PTP clock steering) and CAP_SYS_NICE
+# (real-time GStreamer priority) are available without a dedicated service user.
 Environment=RUST_LOG=info
-# PipeWire слушает в сессии пользователя, не в системной. uid на платах и на PC — 1000.
+# PipeWire runs in the user session (default uid 1000).
 Environment=XDG_RUNTIME_DIR=/run/user/1000
-# Запас проигрывателя, мс. 40, 20 или 5 — правка и перезапуск агента, без пересборки.
+# Playback ring buffer target in ms (e.g. 40, 20, or 5); restart agent to apply.
 Environment=ZVUCAST_PLAY_MS=40
 ExecStart=/usr/local/bin/zvucast agent --config /etc/zvucast.toml
 Restart=always
@@ -706,12 +711,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# v1 работает от root: AmbientCapabilities без User= действуют только от root
-# (CAP_SYS_TIME — подстройка PTP-часов, CAP_SYS_NICE — RT-приоритет gst).
-# Hardening (выделенный юзер + ограниченный набор capabilities) — Phase 3.
+# Runs as root for CAP_SYS_TIME and CAP_SYS_NICE.
 Environment=RUST_LOG=info
-# /etc/zvucast может отсутствовать на свежем узле — контроллер его не создаёт
-# (только claim-агента делает create_dir_all), поэтому директория — до старта.
+# Ensure /etc/zvucast exists on fresh nodes before the controller opens state.json.
 ExecStartPre=/usr/bin/mkdir -p /etc/zvucast
 ExecStart=/usr/local/bin/zvucast controller --listen 0.0.0.0:8080 --state /etc/zvucast/state.json
 Restart=always
