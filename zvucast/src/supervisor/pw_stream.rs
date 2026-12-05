@@ -197,6 +197,53 @@ impl Drop for PwCapture {
     }
 }
 
+fn capture_stream_props(
+    node_name: &str,
+    target: &str,
+    capture_sink: bool,
+    quantum: u32,
+) -> pw::properties::PropertiesBox {
+    let latency = format!("{quantum}/{RATE_HZ}");
+    // Без `media.role` и с выключенным `state.restore-*`: WirePlumber иначе
+    // подставляет сохранённую громкость чужой роли (например `Music`) или
+    // самого потока, скрыто ослабляя сигнал поверх громкости устройства.
+    let mut props = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::APP_NAME => "zvucast",
+        *pw::keys::NODE_NAME => node_name,
+        *pw::keys::TARGET_OBJECT => target,
+        *pw::keys::NODE_LATENCY => latency.as_str(),
+        "node.dont-fallback" => "true",
+        "node.dont-move" => "true",
+        "state.restore-props" => "false",
+        "state.restore-target" => "false",
+    };
+    if capture_sink {
+        props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+        props.insert(*pw::keys::NODE_PASSIVE, "true");
+    }
+    props
+}
+
+fn play_stream_props(target: &str, quantum: u32) -> pw::properties::PropertiesBox {
+    let latency = format!("{quantum}/{RATE_HZ}");
+    // Без `media.role` и с выключенным `state.restore-*`: поток воспроизведения
+    // обязан оставаться на 1.0, а громкостью управляет только sink в веб-UI.
+    properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Playback",
+        *pw::keys::APP_NAME => "zvucast",
+        *pw::keys::NODE_NAME => "zvucast-play",
+        *pw::keys::TARGET_OBJECT => target,
+        *pw::keys::NODE_LATENCY => latency.as_str(),
+        "node.dont-fallback" => "true",
+        "node.dont-move" => "true",
+        "state.restore-props" => "false",
+        "state.restore-target" => "false",
+    }
+}
+
 fn run_capture_loop(
     target: String,
     capture_sink: bool,
@@ -214,27 +261,12 @@ fn run_capture_loop(
             .connect_rc(None)
             .map_err(|e| anyhow::anyhow!("pw connect: {e}"))?;
 
-        let latency = format!("{quantum}/{RATE_HZ}");
         let node_name = if capture_sink {
             "zvucast-feed-cap"
         } else {
             "zvucast-line-cap"
         };
-        let mut props = properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Music",
-            *pw::keys::APP_NAME => "zvucast",
-            *pw::keys::NODE_NAME => node_name,
-            *pw::keys::TARGET_OBJECT => target.as_str(),
-            *pw::keys::NODE_LATENCY => latency.as_str(),
-            "node.dont-fallback" => "true",
-            "node.dont-move" => "true",
-        };
-        if capture_sink {
-            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
-            props.insert(*pw::keys::NODE_PASSIVE, "true");
-        }
+        let props = capture_stream_props(node_name, &target, capture_sink, quantum);
 
         let stream = pw::stream::StreamBox::new(&core, node_name, props)
             .map_err(|e| anyhow::anyhow!("pw capture stream: {e}"))?;
@@ -383,18 +415,7 @@ fn run_play_loop(
             .connect_rc(None)
             .map_err(|e| anyhow::anyhow!("pw connect: {e}"))?;
 
-        let latency = format!("{quantum}/{RATE_HZ}");
-        let props = properties! {
-            *pw::keys::MEDIA_TYPE => "Audio",
-            *pw::keys::MEDIA_CATEGORY => "Playback",
-            *pw::keys::MEDIA_ROLE => "Music",
-            *pw::keys::APP_NAME => "zvucast",
-            *pw::keys::NODE_NAME => "zvucast-play",
-            *pw::keys::TARGET_OBJECT => target.as_str(),
-            *pw::keys::NODE_LATENCY => latency.as_str(),
-            "node.dont-fallback" => "true",
-            "node.dont-move" => "true",
-        };
+        let props = play_stream_props(&target, quantum);
 
         let stream = pw::stream::StreamBox::new(&core, "zvucast-play", props)
             .map_err(|e| anyhow::anyhow!("pw play stream: {e}"))?;
@@ -532,6 +553,30 @@ mod tests {
         let bytes = s16le_stereo_pod();
         assert!(!bytes.is_empty());
         assert!(Pod::from_bytes(&bytes).is_some());
+    }
+
+    #[test]
+    fn stream_props_omit_media_role_and_disable_wireplumber_restore() {
+        init_pw();
+        let play = play_stream_props("alsa_output.test", 128);
+        assert_eq!(play.get(*pw::keys::MEDIA_ROLE), None);
+        assert_eq!(play.get("state.restore-props"), Some("false"));
+        assert_eq!(play.get("state.restore-target"), Some("false"));
+        assert_eq!(play.get(*pw::keys::TARGET_OBJECT), Some("alsa_output.test"));
+        assert_eq!(play.get(*pw::keys::NODE_LATENCY), Some("128/48000"));
+
+        let feed = capture_stream_props("zvucast-feed-cap", "zvucast-sendspin-1", true, 128);
+        assert_eq!(feed.get(*pw::keys::MEDIA_ROLE), None);
+        assert_eq!(feed.get("state.restore-props"), Some("false"));
+        assert_eq!(feed.get("state.restore-target"), Some("false"));
+        assert_eq!(feed.get(*pw::keys::STREAM_CAPTURE_SINK), Some("true"));
+        assert_eq!(feed.get(*pw::keys::NODE_PASSIVE), Some("true"));
+
+        let line = capture_stream_props("zvucast-line-cap", "alsa_input.test", false, 128);
+        assert_eq!(line.get(*pw::keys::MEDIA_ROLE), None);
+        assert_eq!(line.get("state.restore-props"), Some("false"));
+        assert_eq!(line.get("state.restore-target"), Some("false"));
+        assert_eq!(line.get(*pw::keys::STREAM_CAPTURE_SINK), None);
     }
 
     #[test]
