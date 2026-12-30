@@ -91,12 +91,19 @@ fn json_str(value: &str) -> String {
 
 /// Пропсы `support.null-audio-sink`. `visible` — узел апплета:
 /// `node.virtual` не true, pipewire-pulse ставит HARDWARE и Plasma
-/// его показывает. Скрытый синк (Sendspin, Spotify) в апплет не лезет.
+/// его показывает. Скрытый синк (Sendspin, Spotify) в апплет не лезет
+/// и не восстанавливает чужую громкость из WirePlumber (`state.restore-props:false`),
+/// чтобы его собственная громкость всегда оставалась 1.0.
 /// `priority.driver` нет. `object.linger` нет.
 pub fn null_sink_props(name: &str, description: &str, visible: bool) -> String {
     let virtual_flag = if visible { "false" } else { "true" };
+    let restore = if visible {
+        ""
+    } else {
+        ",\"state.restore-props\":false"
+    };
     format!(
-        "{{\"factory.name\":\"{factory}\",\"node.name\":{name},\"node.description\":{desc},\"media.class\":\"Audio/Sink\",\"audio.rate\":48000,\"audio.channels\":2,\"audio.position\":\"[ FL FR ]\",\"node.force-quantum\":{quantum},\"node.virtual\":{virtual_flag},\"session.suspend-timeout-seconds\":0,\"priority.session\":50,\"monitor.channel-volumes\":true,\"monitor.passthrough\":true}}",
+        "{{\"factory.name\":\"{factory}\",\"node.name\":{name},\"node.description\":{desc},\"media.class\":\"Audio/Sink\",\"audio.rate\":48000,\"audio.channels\":2,\"audio.position\":\"[ FL FR ]\",\"node.force-quantum\":{quantum},\"node.virtual\":{virtual_flag},\"session.suspend-timeout-seconds\":0,\"priority.session\":50,\"monitor.channel-volumes\":true,\"monitor.passthrough\":true{restore}}}",
         factory = NULL_SINK_FACTORY,
         name = json_str(name),
         desc = json_str(description),
@@ -416,7 +423,9 @@ mod tests {
         let hidden = null_sink_props("zvucast-sendspin-hall", "ZvucastSendspin", false);
         assert!(sink.contains("\"node.virtual\":false"), "{sink}");
         assert!(!sink.contains("\"node.virtual\":true"), "{sink}");
+        assert!(!sink.contains("state.restore-props"), "{sink}");
         assert!(hidden.contains("\"node.virtual\":true"), "{hidden}");
+        assert!(hidden.contains("\"state.restore-props\":false"), "{hidden}");
         assert!(sink.contains("\"node.description\":\"Zvucast: Зал\""), "{sink}");
         assert_eq!(applet_label("Зал"), "Zvucast: Зал");
     }

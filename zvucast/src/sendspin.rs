@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,10 +12,11 @@ use mdns_sd::{DaemonEvent, ServiceDaemon, ServiceInfo};
 use sendspin::audio::decode::{Decoder, FlacDecoder, PcmDecoder, PcmEndian};
 use sendspin::audio::{AudioBuffer, AudioFormat, Codec, SyncedPlayer, SyncedPlayerConfig};
 use sendspin::protocol::messages::{
-    AudioFormatSpec, GoodbyeReason, Message, PlayerCommandType, PlayerState, PlayerStateCommand,
-    PlayerV1Support, ServerCommand, StreamPlayerConfig,
+    AudioFormatSpec, ClientState, ClientSyncState, GoodbyeReason, Message, PlayerCommandType,
+    PlayerState, PlayerStateCommand, PlayerV1Support, ServerCommand, StreamPlayerConfig,
 };
 use sendspin::{ConnectionManager, ManagedConnection, ProtocolClientBuilder, ProtocolListener};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc as tokio_mpsc, watch, Notify};
 use zproto::VirtualZone;
 
@@ -287,6 +288,90 @@ struct Slot {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Сохранённые громкость (0..=100) и mute плеера Sendspin для зоны.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedVolume {
+    pub volume: u8,
+    pub muted: bool,
+}
+
+impl Default for SavedVolume {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            muted: false,
+        }
+    }
+}
+
+impl SavedVolume {
+    fn clamped(self) -> Self {
+        Self {
+            volume: self.volume.min(100),
+            muted: self.muted,
+        }
+    }
+}
+
+fn volume_state_path(zone_id: &str) -> PathBuf {
+    Path::new(CLIENT_DIR).join(format!("{zone_id}.state"))
+}
+
+pub fn load_volume(path: &Path) -> SavedVolume {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return SavedVolume::default();
+    };
+    serde_json::from_str::<SavedVolume>(&content)
+        .map(SavedVolume::clamped)
+        .unwrap_or_default()
+}
+
+pub fn save_volume(path: &Path, state: SavedVolume) {
+    let state = state.clamped();
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!(%e, ?path, "sendspin: не удалось создать каталог состояния громкости");
+            return;
+        }
+    }
+    let Ok(json) = serde_json::to_string(&state) else {
+        return;
+    };
+    let tmp = path.with_extension("state.tmp");
+    if let Err(e) = std::fs::write(&tmp, format!("{json}\n")) {
+        tracing::warn!(%e, ?tmp, "sendspin: не удалось записать временный файл громкости");
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(%e, ?path, "sendspin: не удалось сохранить файл громкости");
+    }
+}
+
+fn player_state(state: SavedVolume) -> PlayerState {
+    let state = state.clamped();
+    PlayerState {
+        volume: Some(state.volume),
+        muted: Some(state.muted),
+        static_delay_ms: Some(0),
+        required_lead_time_ms: Some(500),
+        min_buffer_ms: Some(500),
+        supported_commands: Some(vec![PlayerStateCommand::SetStaticDelay]),
+    }
+}
+
+fn client_state_message(external_active: bool, state: SavedVolume) -> Message {
+    let sync_state = if external_active {
+        ClientSyncState::ExternalSource
+    } else {
+        ClientSyncState::Synchronized
+    };
+    Message::ClientState(ClientState {
+        state: Some(sync_state),
+        player: Some(player_state(state)),
+    })
+}
+
 struct ZoneCtx {
     zone_id: String,
     zone_name: String,
@@ -295,6 +380,8 @@ struct ZoneCtx {
     external: tokio_mpsc::Receiver<External>,
     /// Последняя команда владельца. Новое соединение получает её снова.
     latest_external: Option<External>,
+    /// Сохранённые громкость и mute этой зоны; переживают реконнекты и рестарт.
+    volume: SavedVolume,
     stop: Arc<AtomicBool>,
     wake: Arc<Notify>,
     /// Общий демон. None — `ServiceDaemon::new` не удался, зона повторяет сессию.
@@ -466,6 +553,7 @@ impl Players {
         let mdns_fault = self.mdns_fault_rx.clone();
         let task = self.runtime.spawn(async move {
             let id = zone_id.clone();
+            let volume = load_volume(&volume_state_path(&zone_id));
             run_zone(ZoneCtx {
                 zone_id,
                 zone_name,
@@ -473,6 +561,7 @@ impl Players {
                 notes,
                 external: rx,
                 latest_external: None,
+                volume,
                 stop: stop_task,
                 wake: wake_task,
                 mdns,
@@ -591,7 +680,8 @@ async fn run_session(ctx: &mut ZoneCtx, cable: &mut Option<virtual_output::HeldS
 
     let client_id = load_client_id(&Path::new(CLIENT_DIR).join(&ctx.zone_id));
     let friendly = friendly_name(&ctx.zone_name);
-    let listener = match open_listener(&client_id, &friendly).await {
+    let listener_initial = ctx.volume;
+    let listener = match open_listener(&client_id, &friendly, listener_initial).await {
         Ok(listener) => listener,
         Err(err) => return SessionEnd::Retry(format!("слушатель: {err}")),
     };
@@ -612,7 +702,7 @@ async fn run_session(ctx: &mut ZoneCtx, cable: &mut Option<virtual_output::HeldS
         Err(err) => return SessionEnd::Retry(err),
     };
     let mut manager = ConnectionManager::new(listener);
-    connection_loop(ctx, cable, &mut manager, &mut announcer, baseline).await
+    connection_loop(ctx, cable, &mut manager, &mut announcer, baseline, listener_initial).await
 }
 
 async fn connection_loop(
@@ -621,6 +711,7 @@ async fn connection_loop(
     manager: &mut ConnectionManager,
     announcer: &mut Announcer,
     baseline: u64,
+    listener_initial: SavedVolume,
 ) -> SessionEnd {
     let zone_id = ctx.zone_id.clone();
     loop {
@@ -650,7 +741,7 @@ async fn connection_loop(
                         say_goodbye(manager, announcer, &zone_id).await;
                         return SessionEnd::Retry(ended);
                     }
-                    _ = serve(manager, conn, ctx, baseline) => {}
+                    _ = serve(manager, conn, ctx, baseline, listener_initial) => {}
                 }
                 if ctx.stop.load(Ordering::Relaxed) {
                     shutdown_slot(manager, announcer, &zone_id, cable).await;
@@ -722,13 +813,14 @@ async fn serve(
     mut conn: ManagedConnection,
     ctx: &mut ZoneCtx,
     baseline: u64,
+    listener_initial: SavedVolume,
 ) {
     let mut playback = Playback {
         decoder: None,
         format: None,
         player: None,
-        volume: 100,
-        muted: false,
+        volume: ctx.volume.volume,
+        muted: ctx.volume.muted,
         format_warned: false,
     };
     let mut applied: Option<External> = None;
@@ -741,6 +833,19 @@ async fn serve(
         }
     }
     apply_latest(ctx, &conn, &mut playback.player, &mut applied).await;
+    // ProtocolListener рассылает при рукопожатии initial_player_state,
+    // зафиксированный при старте слушателя. Если с тех пор громкость или mute
+    // менялись, сразу сообщаем серверу актуальное сохранённое состояние.
+    if ctx.volume != listener_initial {
+        let external_active = matches!(ctx.latest_external, Some(External::Enter(_)));
+        if let Err(err) = conn
+            .sender
+            .send_message(client_state_message(external_active, ctx.volume))
+            .await
+        {
+            tracing::warn!("sendspin {}: sync громкости: {err}", ctx.zone_id);
+        }
+    }
     let mut messages_open = true;
     let mut audio_open = true;
     loop {
@@ -765,7 +870,20 @@ async fn serve(
             }
             msg = conn.messages.recv(), if messages_open => {
                 match msg {
-                    Some(msg) => handle_message(manager, &conn, &ctx.zone_id, &ctx.notes, &mut playback, msg),
+                    Some(msg) => {
+                        if let Some(updated) = handle_message(manager, &conn, &ctx.zone_id, &ctx.notes, &mut playback, msg) {
+                            ctx.volume = updated;
+                            save_volume(&volume_state_path(&ctx.zone_id), updated);
+                            let external_active = matches!(ctx.latest_external, Some(External::Enter(_)));
+                            if let Err(err) = conn
+                                .sender
+                                .send_message(client_state_message(external_active, updated))
+                                .await
+                            {
+                                tracing::warn!("sendspin {}: client/state громкости: {err}", ctx.zone_id);
+                            }
+                        }
+                    }
                     None => messages_open = false,
                 }
             }
@@ -791,7 +909,7 @@ async fn apply_latest(
     let Some(cmd) = ctx.latest_external.clone() else {
         return;
     };
-    if deliver_external(&ctx.zone_id, &cmd, conn, player).await {
+    if deliver_external(&ctx.zone_id, &cmd, conn, player, ctx.volume).await {
         *applied = Some(cmd);
     } else {
         *applied = None;
@@ -803,10 +921,11 @@ async fn deliver_external(
     cmd: &External,
     conn: &ManagedConnection,
     player: &mut Option<SyncedPlayer>,
+    volume: SavedVolume,
 ) -> bool {
     let result = match cmd {
         External::Enter(_) => conn.enter_external_source().await,
-        External::Exit(_) => conn.exit_external_source(None).await,
+        External::Exit(_) => conn.exit_external_source(Some(player_state(volume))).await,
     };
     match result {
         Ok(()) => {
@@ -831,7 +950,7 @@ fn handle_message(
     notes: &std::sync::mpsc::Sender<Note>,
     playback: &mut Playback,
     msg: Message,
-) {
+) -> Option<SavedVolume> {
     match msg {
         Message::StreamStart(start) => {
             emit_note(notes, zone_id, Wire::StreamStart);
@@ -849,46 +968,53 @@ fn handle_message(
                     playback.format = Some(format);
                 }
             }
+            None
         }
         Message::StreamEnd(_) => {
             if let Some(player) = playback.player.as_ref() {
                 player.clear();
             }
             emit_note(notes, zone_id, Wire::StreamEnd);
+            None
         }
         Message::StreamClear(_) => {
             if let Some(player) = playback.player.as_ref() {
                 player.clear();
             }
             emit_note(notes, zone_id, Wire::StreamClear);
+            None
         }
         Message::ServerCommand(command) => apply_server_command(playback, &command),
-        _ => {}
+        _ => None,
     }
 }
 
-fn apply_server_command(playback: &mut Playback, command: &ServerCommand) {
-    let Some(player_cmd) = command.player.as_ref() else {
-        return;
-    };
+fn apply_server_command(playback: &mut Playback, command: &ServerCommand) -> Option<SavedVolume> {
+    let player_cmd = command.player.as_ref()?;
     match player_cmd.command {
         PlayerCommandType::Volume => {
-            if let Some(volume) = player_cmd.volume {
-                playback.volume = volume;
-                if let Some(player) = playback.player.as_ref() {
-                    player.set_volume(volume);
-                }
+            let volume = player_cmd.volume?.min(100);
+            playback.volume = volume;
+            if let Some(player) = playback.player.as_ref() {
+                player.set_volume(volume);
             }
+            Some(SavedVolume {
+                volume: playback.volume,
+                muted: playback.muted,
+            })
         }
         PlayerCommandType::Mute => {
-            if let Some(muted) = player_cmd.mute {
-                playback.muted = muted;
-                if let Some(player) = playback.player.as_ref() {
-                    player.set_mute(muted);
-                }
+            let muted = player_cmd.mute?;
+            playback.muted = muted;
+            if let Some(player) = playback.player.as_ref() {
+                player.set_mute(muted);
             }
+            Some(SavedVolume {
+                volume: playback.volume,
+                muted: playback.muted,
+            })
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -1040,6 +1166,7 @@ fn emit_note(notes: &std::sync::mpsc::Sender<Note>, zone_id: &str, wire: Wire) {
 async fn open_listener(
     client_id: &str,
     friendly: &str,
+    initial_volume: SavedVolume,
 ) -> Result<ProtocolListener, sendspin::error::Error> {
     ProtocolClientBuilder::builder()
         .client_id(client_id.to_string())
@@ -1062,14 +1189,7 @@ async fn open_listener(
             buffer_capacity: 1_000_000,
             supported_commands: vec!["volume".into(), "mute".into()],
         })
-        .initial_player_state(PlayerState {
-            volume: Some(100),
-            muted: Some(false),
-            static_delay_ms: Some(0),
-            required_lead_time_ms: Some(500),
-            min_buffer_ms: Some(500),
-            supported_commands: Some(vec![PlayerStateCommand::SetStaticDelay]),
-        })
+        .initial_player_state(player_state(initial_volume))
         .build()
         .listen("0.0.0.0:0")
         .await
@@ -1565,5 +1685,75 @@ mod tests {
             mdns_notice(&DaemonEvent::IpDel(Ipv4Addr::LOCALHOST.into())),
             MdnsNotice::Quiet
         );
+    }
+
+    #[test]
+    fn saved_volume_roundtrips_and_clamps() {
+        let dir = std::env::temp_dir().join(format!("zv-spin-vol-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("hall.state");
+        assert_eq!(load_volume(&path), SavedVolume { volume: 100, muted: false });
+
+        save_volume(&path, SavedVolume { volume: 37, muted: true });
+        assert_eq!(load_volume(&path), SavedVolume { volume: 37, muted: true });
+
+        save_volume(&path, SavedVolume { volume: 140, muted: false });
+        assert_eq!(load_volume(&path), SavedVolume { volume: 100, muted: false });
+
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_volume(&path), SavedVolume { volume: 100, muted: false });
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn server_volume_and_mute_commands_return_updated_state_for_ack() {
+        use sendspin::protocol::messages::PlayerCommand;
+
+        let mut playback = Playback {
+            decoder: None,
+            format: None,
+            player: None,
+            volume: 60,
+            muted: false,
+            format_warned: false,
+        };
+        let vol_cmd = ServerCommand {
+            player: Some(PlayerCommand {
+                command: PlayerCommandType::Volume,
+                volume: Some(35),
+                mute: None,
+                static_delay_ms: None,
+            }),
+        };
+        assert_eq!(
+            apply_server_command(&mut playback, &vol_cmd),
+            Some(SavedVolume { volume: 35, muted: false })
+        );
+        assert_eq!(playback.volume, 35);
+
+        let mute_cmd = ServerCommand {
+            player: Some(PlayerCommand {
+                command: PlayerCommandType::Mute,
+                volume: None,
+                mute: Some(true),
+                static_delay_ms: None,
+            }),
+        };
+        assert_eq!(
+            apply_server_command(&mut playback, &mute_cmd),
+            Some(SavedVolume { volume: 35, muted: true })
+        );
+        assert!(playback.muted);
+
+        let msg = client_state_message(false, SavedVolume { volume: 35, muted: true });
+        let wire = serde_json::to_string(&msg).unwrap();
+        assert!(wire.contains("\"volume\":35"), "{wire}");
+        assert!(wire.contains("\"muted\":true"), "{wire}");
+        assert!(wire.contains("\"synchronized\""), "{wire}");
+
+        let ext = client_state_message(true, SavedVolume { volume: 35, muted: true });
+        let ext_wire = serde_json::to_string(&ext).unwrap();
+        assert!(ext_wire.contains("\"external_source\""), "{ext_wire}");
+        assert!(ext_wire.contains("\"volume\":35"), "{ext_wire}");
     }
 }
