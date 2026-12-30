@@ -213,9 +213,27 @@ pub async fn run(cfg: AgentConfig, node_id: String, version: String) -> Result<(
     // Одноразовый осмотр при старте агента (до запуска звука): без минутного
     // цикла не форкает gst-inspect/systemctl во время воспроизведения и сразу
     // даёт контроллеру актуальную сводку готовности без 5с ожидания.
+    let setup_backend = cfg.playback_backend;
+    let setup_is_tx = roles.contains(&Role::Tx);
+    let mut setup_uplink = uplink.clone();
     tokio::spawn(async move {
-        if let Ok(snap) =
-            tokio::task::spawn_blocking(|| crate::setup::inspect(&crate::setup::SystemHost)).await
+        let active_iface = tokio::time::timeout(
+            Duration::from_millis(500),
+            setup_uplink.wait_for(|link| link.is_some()),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .and_then(|guard| guard.as_ref().map(|link| link.name.clone()));
+        let ctx = crate::setup::InspectCtx {
+            backend: setup_backend,
+            is_tx: setup_is_tx,
+            active_iface,
+        };
+        if let Ok(snap) = tokio::task::spawn_blocking(move || {
+            crate::setup::inspect_with(&crate::setup::SystemHost, &ctx)
+        })
+        .await
         {
             let _ = setup_tx.send(snap);
         }

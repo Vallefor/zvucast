@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { api, type DeviceVolume, type InputView, type MasterInfo, type NodePatch, type NodeView } from '../api'
 import { channelCount, type MessageKey, type Translate } from '../i18n'
 import { useI18n } from '../locale'
-import { addableDevices, deviceVolume, enableDevice, flowDevices, groupDevices, isPlaying, settleCommands, showStartAll, showStopAll, showVolumeSlider, transport, volumeFromPercent, volumePercent, type PendingCommand } from '../nodesView'
+import { addableDevices, deviceVolume, enableDevice, flowDevices, groupDevices, groupSetupIssues, isPlaying, settleCommands, showStartAll, showStopAll, showVolumeSlider, transport, volumeFromPercent, volumePercent, type PendingCommand, type SetupRow } from '../nodesView'
 import { offer, updateWait } from '../update'
 import { Badge, Button, useRun, useUi } from '../ui'
 
@@ -184,6 +184,7 @@ const SETUP_KEY: Record<string, MessageKey> = {
   pipewire: 'setup.pipewire',
   wireplumber: 'setup.wireplumber',
   'pipewire-pulse': 'setup.pipewirePulse',
+  'pw-tools': 'setup.pwTools',
   'pw-cat': 'setup.pwCat',
   gstreamer: 'setup.gstreamer',
   linger: 'setup.linger',
@@ -193,6 +194,13 @@ const SETUP_KEY: Record<string, MessageKey> = {
   'wifi-powersave': 'setup.wifi',
   controller: 'setup.controller',
   soloist: 'setup.soloist',
+}
+
+const SETUP_DETAIL_KEY: Record<string, MessageKey> = {
+  'soloist-missing': 'setup.detail.soloistMissing',
+  'soloist-expired': 'setup.detail.soloistExpired',
+  'soloist-failed': 'setup.detail.soloistFailed',
+  'unsupported-os': 'setup.detail.unsupportedOs',
 }
 
 async function copyCommand(text: string, el: HTMLElement) {
@@ -212,7 +220,7 @@ async function copyCommand(text: string, el: HTMLElement) {
 
 function setupBlock(nodes: NodeView[], t: Translate) {
   const groups = nodes.filter((n) => n.online).flatMap((n) => {
-    const rows: { key: string; title: string; detail: string; command: string }[] = []
+    const rows: SetupRow[] = []
     if (n.setup == null) {
       rows.push({ key: 'old', title: t('setup.old'), detail: '', command: '' })
       if (n.spotify) {
@@ -221,16 +229,22 @@ function setupBlock(nodes: NodeView[], t: Translate) {
     } else {
       n.setup.forEach((issue, i) => {
         const key = SETUP_KEY[issue.id]
+        const rawDetail = issue.detail ?? ''
+        const detailKey = SETUP_DETAIL_KEY[rawDetail]
         rows.push({
           key: `${issue.id}-${i}`,
           title: key ? t(key) : issue.id,
-          detail: issue.detail ?? '',
+          detail: detailKey ? t(detailKey) : rawDetail,
           command: issue.command,
         })
       })
     }
     if (rows.length === 0) return []
-    return [{ id: `${n.node_id}@${n.ip}`, name: n.display_name ?? n.name, rows }]
+    return [{
+      id: `${n.node_id}@${n.ip}`,
+      name: n.display_name ?? n.name,
+      groups: groupSetupIssues(rows),
+    }]
   })
   if (groups.length === 0) return null
   return (
@@ -239,17 +253,22 @@ function setupBlock(nodes: NodeView[], t: Translate) {
       {groups.map((g) => (
         <div key={g.id}>
           <h3 className="device-name">{g.name}</h3>
-          {g.rows.map((row) => (
-            <div key={row.key}>
-              <div>{row.title}</div>
-              {row.detail && <p className="hint">{row.detail}</p>}
-              {row.command && (
-                <pre className="setup-cmd" onClick={(e) => void copyCommand(row.command, e.currentTarget)}>{row.command}</pre>
+          {g.groups.map((group) => (
+            <div key={group.key} className="setup-group">
+              {group.items.map((item) => (
+                <div key={item.key} className="setup-item">
+                  <div>{item.title}</div>
+                  {item.detail && <p className="hint">{item.detail}</p>}
+                </div>
+              ))}
+              {group.command && (
+                <pre className="setup-cmd" onClick={(e) => void copyCommand(group.command, e.currentTarget)}>{group.command}</pre>
               )}
             </div>
           ))}
         </div>
       ))}
+      <p className="hint setup-hint">{t('setup.restartHint')}</p>
     </section>
   )
 }

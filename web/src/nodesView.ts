@@ -162,3 +162,43 @@ export function deviceVolume(
   if (hits.length === 1 && finiteVolume(hits[0])) return hits[0]
   return null
 }
+
+export type SetupRow = {
+  key: string
+  title: string
+  detail: string
+  command: string
+}
+
+export type SetupCommandGroup = {
+  key: string
+  items: { key: string; title: string; detail: string }[]
+  command: string
+}
+
+/// Склеивает строки с одинаковой непустой командой в одну группу, сохраняя
+/// порядок первого появления. Строки без команды не сливаются.
+export function groupSetupIssues(rows: SetupRow[]): SetupCommandGroup[] {
+  const groups: SetupCommandGroup[] = []
+  const byCommand = new Map<string, SetupCommandGroup>()
+  for (const row of rows) {
+    const item = { key: row.key, title: row.title, detail: row.detail }
+    if (row.command) {
+      const existing = byCommand.get(row.command)
+      if (existing) {
+        existing.items.push(item)
+        continue
+      }
+      const created: SetupCommandGroup = {
+        key: row.key,
+        items: [item],
+        command: row.command,
+      }
+      byCommand.set(row.command, created)
+      groups.push(created)
+    } else {
+      groups.push({ key: row.key, items: [item], command: '' })
+    }
+  }
+  return groups
+}

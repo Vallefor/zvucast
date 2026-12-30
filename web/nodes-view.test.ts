@@ -7,6 +7,7 @@ import {
   enableDevice,
   flowDevices,
   groupDevices,
+  groupSetupIssues,
   isPlaying,
   settleCommands,
   showStartAll,
@@ -159,4 +160,20 @@ test('имя устройства берётся из первой строки 
   assert.equal(groupDevices(mixed).find((g) => g.key === 'spare')?.name, 'первое имя')
   assert.equal(flowDevices(mixed).find((d) => d.key === 'hdmi')?.name, 'sun9i HDMI Stereo')
   assert.deepEqual(addableDevices(mixed), [{ key: 'spare', name: 'первое имя' }])
+})
+
+test('одинаковые команды setup склеиваются в одну группу', () => {
+  const grouped = groupSetupIssues([
+    { key: 'pipewire-0', title: 'PipeWire is not running', detail: '', command: 'sudo apt-get install -y pipewire' },
+    { key: 'gst-1', title: 'GStreamer plugins are missing', detail: '', command: 'sudo apt-get install -y gst' },
+    { key: 'wireplumber-2', title: 'WirePlumber is not running', detail: '', command: 'sudo apt-get install -y pipewire' },
+    { key: 'other-3', title: 'Missing A', detail: 'unsupported-os', command: '' },
+    { key: 'other-4', title: 'Missing B', detail: 'unsupported-os', command: '' },
+  ])
+  assert.equal(grouped.length, 4)
+  assert.deepEqual(grouped[0].items.map((i) => i.key), ['pipewire-0', 'wireplumber-2'])
+  assert.equal(grouped[0].command, 'sudo apt-get install -y pipewire')
+  assert.deepEqual(grouped[1].items.map((i) => i.key), ['gst-1'])
+  assert.deepEqual(grouped[2].items.map((i) => i.key), ['other-3'])
+  assert.deepEqual(grouped[3].items.map((i) => i.key), ['other-4'])
 })

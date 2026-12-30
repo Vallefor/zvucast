@@ -56,9 +56,9 @@ pub(crate) fn merge_setup(
     }
     if spotify {
         let detail = match soloist {
-            SoloistState::Missing => Some("бинарника нет"),
-            SoloistState::Expired => Some("soloist --version завершился с кодом 10"),
-            SoloistState::Failed => Some("soloist --version не ответил"),
+            SoloistState::Missing => Some("soloist-missing"),
+            SoloistState::Expired => Some("soloist-expired"),
+            SoloistState::Failed => Some("soloist-failed"),
             SoloistState::Ok | SoloistState::Unknown => None,
         };
         if let Some(detail) = detail {

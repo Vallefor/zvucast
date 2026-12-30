@@ -367,13 +367,13 @@ mod tests {
         let merged = merge_setup(true, local.clone(), SoloistState::Missing, "curl soloist", true).unwrap();
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].id, "soloist");
-        assert_eq!(merged[1].detail, "бинарника нет");
+        assert_eq!(merged[1].detail, "soloist-missing");
         assert_eq!(merged[1].command, "curl soloist");
 
         let expired = merge_setup(true, vec![], SoloistState::Expired, "curl soloist", true).unwrap();
-        assert_eq!(expired[0].detail, "soloist --version завершился с кодом 10");
+        assert_eq!(expired[0].detail, "soloist-expired");
         let failed = merge_setup(true, vec![], SoloistState::Failed, "", true).unwrap();
-        assert_eq!(failed[0].detail, "soloist --version не ответил");
+        assert_eq!(failed[0].detail, "soloist-failed");
         assert_eq!(failed[0].command, "");
 
         assert!(merge_setup(true, local.clone(), SoloistState::Ok, "curl soloist", true).unwrap().iter().all(|i| i.id != "soloist"));

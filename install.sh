@@ -350,14 +350,14 @@ install_packages() {
     as_root apt-get install -y \
       pipewire pipewire-bin pipewire-pulse wireplumber \
       gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-      gstreamer1.0-plugins-bad gstreamer1.0-alsa gstreamer1.0-pipewire \
+      gstreamer1.0-alsa gstreamer1.0-pipewire \
       alsa-utils curl ca-certificates iw dbus-user-session rtkit python3 \
       || exit 1
   else
     as_root pacman -Sy --noconfirm || exit 1
     as_root pacman -S --needed --noconfirm \
       pipewire pipewire-alsa pipewire-pulse wireplumber \
-      gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+      gstreamer gst-plugins-base gst-plugins-good \
       gst-plugin-pipewire alsa-utils curl ca-certificates iw rtkit python \
       || exit 1
   fi
@@ -470,7 +470,7 @@ context.properties = {
 ZVUCAST_QUANTUM
   write_file "$latency" <<'ZVUCAST_LATENCY'
 # Do not lock the host graph to a single quantum. Each card's period governs
-# its own ALSA ring buffer, while the 240-frame capture quantum lives on
+# its own ALSA ring buffer, while the 128-frame capture quantum lives on
 # Zvucast's null-sink.
 #
 # HiFiBerry DAC (I2S): period 128, 20 periods = 2560 frames (~53 ms ring).

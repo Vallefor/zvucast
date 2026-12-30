@@ -3017,7 +3017,7 @@ async fn spotify_appends_soloist_issue_on_the_node_json() {
     let nodes: Value = serde_json::from_str(&body).unwrap();
     let setup = node(&nodes, "pc")["setup"].as_array().expect("setup — массив");
     let soloist = setup.iter().find(|i| i["id"] == "soloist").expect("нет строки soloist");
-    assert_eq!(soloist["detail"], "бинарника нет");
+    assert_eq!(soloist["detail"], "soloist-missing");
     assert_eq!(soloist["command"], "curl soloist");
 }
 

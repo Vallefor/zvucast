@@ -543,9 +543,14 @@ label.inline {
 
 .setup-gap { margin: 0 0 1rem; }
 .setup-gap h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+.setup-group { margin-bottom: 0.65rem; }
+.setup-group:last-child { margin-bottom: 0; }
+.setup-item + .setup-item { margin-top: 0.2rem; }
 .setup-cmd {
-  margin: 0.35rem 0 0.75rem;
+  margin: 0.35rem 0 0.25rem;
   padding: 0.55rem 0.7rem;
+  max-height: 16rem;
+  overflow: auto;
   background: var(--bg-sunken);
   border-radius: 8px;
   font-family: var(--mono);
@@ -554,6 +559,7 @@ label.inline {
   cursor: pointer;
   color: var(--text);
 }
+.setup-hint { margin-top: 0.75rem; }
 
 .node-cards { display: flex; flex-direction: column; gap: 0.75rem; }
 

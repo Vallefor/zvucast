@@ -2,37 +2,73 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 use zproto::{SetupIssue, SoloistState};
 
-pub const PKG_UNSUPPORTED: &str =
-    "эта система не из семейства Debian или Arch — пакеты этой командой не ставятся";
+use crate::config::Backend;
+
+pub const UNSUPPORTED_OS_DETAIL: &str = "unsupported-os";
 
 const OS_RELEASE: &str = "/etc/os-release";
 const AGENT_UNIT: &str = "/etc/systemd/system/zvucast-agent.service";
+const AGENT_UNIT_DIR: &str = "/etc/systemd/system/zvucast-agent.service.d";
 const LIMITS: &str = "/etc/security/limits.conf";
+const ASOUND_CARDS: &str = "/proc/asound/cards";
 const SOLOIST_BIN: &str = "/usr/local/bin/soloist";
+const PW_CLI: &str = "/usr/bin/pw-cli";
+const PW_DUMP: &str = "/usr/bin/pw-dump";
+const WPCTL: &str = "/usr/bin/wpctl";
 const PW_RECORD: &str = "/usr/bin/pw-record";
 const PW_PLAY: &str = "/usr/bin/pw-play";
 const QUANTUM_CONF: &str = "/etc/pipewire/pipewire.conf.d/99-zvucast-quantum.conf";
 const LATENCY_CONF: &str = "/etc/wireplumber/wireplumber.conf.d/99-zvucast-latency.conf";
 
+const GST_REQUIRED: &[&str] = &[
+    "appsrc",
+    "audiomixer",
+    "udpsrc",
+    "rtpjitterbuffer",
+    "rtpL16pay",
+    "level",
+];
+
 const QUANTUM_MARKS: &[&str] = &[
     "default.clock.rate = 48000",
     "default.clock.allowed-rates = [ 48000 ]",
 ];
-/// Общий период 128, период 128 у HiFiBerry, запас наушников bcm2835 и UCA202.
-const LATENCY_MARKS: &[&str] = &[
+/// Общее правило периода ALSA — нужно на любом PipeWire-узле.
+const BASE_LATENCY_MARKS: &[&str] = &[
     "api.alsa.period-size = 128",
     "api.alsa.headroom = 0",
     "api.alsa.disable-batch = true",
+];
+const HEADPHONES_LATENCY_MARKS: &[&str] = &[
     "alsa.card_name = \"bcm2835 Headphones\"",
     "api.alsa.period-size = 1024",
     "api.alsa.headroom = 2048",
     "api.alsa.disable-batch = false",
-    "alsa.card_name = \"snd_rpi_hifiberry_dac\"",
+];
+const USB_CODEC_LATENCY_MARKS: &[&str] = &[
     "alsa.card_name = \"USB Audio CODEC\"",
     "api.alsa.period-size = 960",
     "api.alsa.period-num = 16",
     "api.alsa.headroom = 1920",
 ];
+
+/// Контекст проверки: бэкенд, наличие роли передачи и активный интерфейс.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectCtx {
+    pub backend: Backend,
+    pub is_tx: bool,
+    pub active_iface: Option<String>,
+}
+
+impl Default for InspectCtx {
+    fn default() -> Self {
+        Self {
+            backend: Backend::PipeWire,
+            is_tx: true,
+            active_iface: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -55,6 +91,10 @@ pub trait Host: Sync {
     fn wireless_ifaces(&self) -> Vec<String>;
     /// `limits.conf` и `limits.d/*.conf` одним текстом. Каталога может не быть.
     fn limits_text(&self) -> String;
+    /// Юнит агента и drop-in'ы `zvucast-agent.service.d/*.conf` одним текстом.
+    fn agent_unit_text(&self) -> String {
+        self.read_to_string(AGENT_UNIT).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,28 +170,36 @@ impl Host for SystemHost {
     }
 
     fn limits_text(&self) -> String {
-        let mut chunks = Vec::new();
-        if let Some(text) = self.read_to_string(LIMITS) {
+        read_conf_stack(self, LIMITS, "/etc/security/limits.d")
+    }
+
+    fn agent_unit_text(&self) -> String {
+        read_conf_stack(self, AGENT_UNIT, AGENT_UNIT_DIR)
+    }
+}
+
+fn read_conf_stack(host: &impl Host, base: &str, dropin_dir: &str) -> String {
+    let mut chunks = Vec::new();
+    if let Some(text) = host.read_to_string(base) {
+        chunks.push(text);
+    }
+    let Ok(entries) = std::fs::read_dir(dropin_dir) else {
+        return chunks.join("\n");
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("conf") {
+            continue;
+        }
+        let Some(path) = path.to_str() else {
+            continue;
+        };
+        if let Some(text) = host.read_to_string(path) {
             chunks.push(text);
         }
-        let Ok(entries) = std::fs::read_dir("/etc/security/limits.d") else {
-            return chunks.join("\n");
-        };
-        let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-        paths.sort();
-        for path in paths {
-            if path.extension().and_then(|ext| ext.to_str()) != Some("conf") {
-                continue;
-            }
-            let Some(path) = path.to_str() else {
-                continue;
-            };
-            if let Some(text) = self.read_to_string(path) {
-                chunks.push(text);
-            }
-        }
-        chunks.join("\n")
     }
+    chunks.join("\n")
 }
 
 fn cmd_from_output(output: Output) -> Cmd {
@@ -207,13 +255,19 @@ fn unquote(value: &str) -> String {
 
 pub fn audio_uid(unit_text: &str) -> u32 {
     const MARK: &str = "XDG_RUNTIME_DIR=/run/user/";
-    let Some(at) = unit_text.find(MARK) else {
-        return 1000;
-    };
-    let rest = &unit_text[at + MARK.len()..];
-    let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let token = rest[..token_len].trim_matches(|ch: char| ch == '"' || ch == '\'');
-    token.parse().unwrap_or(1000)
+    for line in unit_text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(at) = trimmed.rfind(MARK) {
+            let rest = &trimmed[at + MARK.len()..];
+            let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let token = rest[..token_len].trim_matches(|ch: char| ch == '"' || ch == '\'');
+            return token.parse().unwrap_or(1000);
+        }
+    }
+    1000
 }
 
 pub fn soloist_arch(uname_m: &str) -> Option<&'static str> {
@@ -227,30 +281,56 @@ pub fn soloist_arch(uname_m: &str) -> Option<&'static str> {
 
 pub fn soloist_command(arch: &str) -> String {
     format!(
-        "tmp=$(mktemp -d) && curl --fail --location --max-time 90 -o \"$tmp/soloist.tar.gz\" \"https://soloist-builds.spotifycdn.com/soloist_release_{arch}.tar.gz\" && tar -xzf \"$tmp/soloist.tar.gz\" -C \"$tmp\" && sudo install -m 755 \"$tmp/soloist\" /usr/local/bin/soloist && soloist --version"
+        "tmp=$(mktemp -d) && curl --fail --location --max-time 90 -o \"$tmp/soloist.tar.gz\" \"https://soloist-builds.spotifycdn.com/soloist_release_{arch}.tar.gz\" && tar -xzf \"$tmp/soloist.tar.gz\" -C \"$tmp\" && sudo install -m 755 \"$tmp/soloist\" /usr/local/bin/soloist && rm -rf \"$tmp\" && soloist --version"
     )
 }
 
-pub fn pipewire_command(family: Family, user: &str, uid: u32) -> String {
+pub fn pipewire_command(
+    family: Family,
+    user: &str,
+    uid: u32,
+    include_pulse: bool,
+) -> Option<String> {
+    let services = if include_pulse {
+        "pipewire.service pipewire-pulse.service wireplumber.service"
+    } else {
+        "pipewire.service wireplumber.service"
+    };
     let tail = format!(
-        "sudo loginctl enable-linger {user} && sudo systemctl start user@{uid}.service && sudo -u {user} XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus systemctl --user enable --now pipewire.service pipewire-pulse.service wireplumber.service"
+        "sudo loginctl enable-linger {user} && sudo systemctl start user@{uid}.service && sudo -u {user} XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus systemctl --user enable --now {services}"
     );
     match family {
-        Family::Apt => format!(
-            "sudo apt-get install -y pipewire pipewire-bin pipewire-pulse wireplumber && {tail}"
-        ),
-        Family::Pacman => format!(
-            "sudo pacman -S --needed --noconfirm pipewire pipewire-pulse wireplumber && {tail}"
-        ),
-        Family::Other => PKG_UNSUPPORTED.to_string(),
+        Family::Apt => {
+            let pkgs = if include_pulse {
+                "pipewire pipewire-bin pipewire-pulse wireplumber"
+            } else {
+                "pipewire pipewire-bin wireplumber"
+            };
+            Some(format!("sudo apt-get install -y {pkgs} && {tail}"))
+        }
+        Family::Pacman => {
+            let pkgs = if include_pulse {
+                "pipewire pipewire-pulse wireplumber"
+            } else {
+                "pipewire wireplumber"
+            };
+            Some(format!("sudo pacman -S --needed --noconfirm {pkgs} && {tail}"))
+        }
+        Family::Other => None,
     }
 }
 
-pub fn gstreamer_command(family: Family) -> String {
+pub fn gstreamer_command(family: Family) -> Option<String> {
     match family {
-        Family::Apt => "sudo apt-get install -y gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad".to_string(),
-        Family::Pacman => "sudo pacman -S --needed --noconfirm gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad".to_string(),
-        Family::Other => PKG_UNSUPPORTED.to_string(),
+        Family::Apt => Some(
+            "sudo apt-get install -y gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
+                .to_string(),
+        ),
+        Family::Pacman => Some(
+            "sudo pacman -S --needed --noconfirm gstreamer gst-plugins-base gst-plugins-good"
+                .to_string(),
+        ),
+        Family::Other => None,
     }
 }
 
@@ -264,18 +344,19 @@ pub fn limits_command(user: &str) -> String {
     )
 }
 
-pub fn wifi_command(family: Family, iface: &str, iw_missing: bool) -> String {
+pub fn wifi_command(family: Family, iface: &str, iw_missing: bool) -> Option<String> {
+    let disable = format!(
+        "sudo iw dev {iface} set power_save off && sudo mkdir -p /etc/NetworkManager/conf.d && printf '[connection]\\nwifi.powersave = 2\\n' | sudo tee /etc/NetworkManager/conf.d/wifi-powersave-off.conf >/dev/null"
+    );
     if !iw_missing {
-        return format!("sudo iw dev {iface} set power_save off");
+        return Some(disable);
     }
     match family {
-        Family::Apt => {
-            format!("sudo apt-get install -y iw && sudo iw dev {iface} set power_save off")
-        }
-        Family::Pacman => format!(
-            "sudo pacman -S --needed --noconfirm iw && sudo iw dev {iface} set power_save off"
-        ),
-        Family::Other => PKG_UNSUPPORTED.to_string(),
+        Family::Apt => Some(format!("sudo apt-get install -y iw && {disable}")),
+        Family::Pacman => Some(format!(
+            "sudo pacman -S --needed --noconfirm iw && {disable}"
+        )),
+        Family::Other => None,
     }
 }
 
@@ -288,7 +369,12 @@ const LATENCY_BODY: &str = include_str!("../../deploy/wireplumber/99-zvucast-lat
 
 /// Пишет оба дропа и перезапускает пользовательский PipeWire.
 /// Текст файлов — тот же, что кладёт установщик.
-pub fn quantum_command(user: &str, uid: u32) -> String {
+pub fn quantum_command(user: &str, uid: u32, include_pulse: bool) -> String {
+    let services = if include_pulse {
+        "pipewire.service pipewire-pulse.service wireplumber.service"
+    } else {
+        "pipewire.service wireplumber.service"
+    };
     format!(
         "sudo mkdir -p -- /etc/pipewire/pipewire.conf.d /etc/wireplumber/wireplumber.conf.d\n\
          sudo tee -- /etc/pipewire/pipewire.conf.d/99-zvucast-quantum.conf >/dev/null <<'ZVUCAST_QUANTUM'\n\
@@ -297,7 +383,7 @@ pub fn quantum_command(user: &str, uid: u32) -> String {
          sudo tee -- /etc/wireplumber/wireplumber.conf.d/99-zvucast-latency.conf >/dev/null <<'ZVUCAST_LATENCY'\n\
          {latency}\
          ZVUCAST_LATENCY\n\
-         sudo -u {user} XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service",
+         sudo -u {user} XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus systemctl --user restart {services}",
         quantum = QUANTUM_BODY,
         latency = LATENCY_BODY,
     )
@@ -325,19 +411,56 @@ fn hifiberry_period_ok(latency: &str) -> bool {
     has_uncommented(block, "api.alsa.period-size = 128")
 }
 
-/// Дропы установщика на месте: часы машины не заперты, частота 48 кГц,
-/// период 128 у HiFiBerry, большой буфер у встроенного джека Pi.
-/// Старый файл с `clock.quantum` или без правила Headphones — нет.
-fn quanta_ok(quantum: Option<&str>, latency: Option<&str>) -> bool {
-    match (quantum, latency) {
-        (Some(quantum), Some(latency)) => {
-            marks_ok(quantum, QUANTUM_MARKS)
-                && !has_uncommented(quantum, "default.clock.quantum")
-                && marks_ok(latency, LATENCY_MARKS)
-                && hifiberry_period_ok(latency)
-        }
-        _ => false,
+/// Дропы установщика на месте: 48 кГц без запирания кванта машины, базовое
+/// правило ALSA 128/0/disable-batch и правила для карт, которые реально есть
+/// в `/proc/asound/cards` этого узла.
+fn quanta_ok(quantum: Option<&str>, latency: Option<&str>, cards: Option<&str>) -> bool {
+    let (Some(quantum), Some(latency)) = (quantum, latency) else {
+        return false;
+    };
+    if !marks_ok(quantum, QUANTUM_MARKS)
+        || has_uncommented(quantum, "default.clock.quantum")
+        || !marks_ok(latency, BASE_LATENCY_MARKS)
+    {
+        return false;
     }
+    let Some(cards) = cards else {
+        return true;
+    };
+    if cards.contains("bcm2835 Headphones") && !marks_ok(latency, HEADPHONES_LATENCY_MARKS) {
+        return false;
+    }
+    if cards.contains("snd_rpi_hifiberry_dac") && !hifiberry_period_ok(latency) {
+        return false;
+    }
+    if cards.contains("USB Audio CODEC") && !marks_ok(latency, USB_CODEC_LATENCY_MARKS) {
+        return false;
+    }
+    true
+}
+
+fn needs_pw_cat(uname_m: &str) -> bool {
+    !matches!(uname_m.trim(), "x86_64" | "aarch64")
+}
+
+fn wifi_targets(ifaces: &[String], active_iface: Option<&str>, host: &impl Host) -> Vec<String> {
+    if let Some(active) = active_iface {
+        if ifaces.iter().any(|iface| iface == active) {
+            return vec![active.to_string()];
+        }
+        return Vec::new();
+    }
+    ifaces
+        .iter()
+        .filter(|iface| {
+            let path = format!("/sys/class/net/{iface}/operstate");
+            match host.read_to_string(&path) {
+                Some(state) => state.trim() == "up",
+                None => true,
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn timeout_argv(secs: u64, program: &str, args: &[&str]) -> Vec<String> {
@@ -351,9 +474,13 @@ pub fn timeout_argv(secs: u64, program: &str, args: &[&str]) -> Vec<String> {
 }
 
 pub fn inspect(host: &(impl Host + Sync)) -> SetupSnapshot {
+    inspect_with(host, &InspectCtx::default())
+}
+
+pub fn inspect_with(host: &(impl Host + Sync), ctx: &InspectCtx) -> SetupSnapshot {
     let (os_release, unit_text, uname) = std::thread::scope(|scope| {
         let os = scope.spawn(|| host.read_to_string(OS_RELEASE).unwrap_or_default());
-        let unit = scope.spawn(|| host.read_to_string(AGENT_UNIT).unwrap_or_default());
+        let unit = scope.spawn(|| host.agent_unit_text());
         let uname = scope.spawn(|| host.uname_m());
         (
             os.join().expect("os-release"),
@@ -364,30 +491,51 @@ pub fn inspect(host: &(impl Host + Sync)) -> SetupSnapshot {
 
     let family = family_of(&os_release);
     let uid = audio_uid(&unit_text);
+    let use_pipewire = ctx.backend == Backend::PipeWire;
+    let check_pw_cat = use_pipewire && needs_pw_cat(&uname);
     let mut ifaces = host.wireless_ifaces();
     ifaces.sort();
+    let wifi_ifaces = wifi_targets(&ifaces, ctx.active_iface.as_deref(), host);
 
     let probed = std::thread::scope(|scope| {
         let passwd = scope.spawn(|| host.run(2, "getent", &owned(&["passwd", &uid.to_string()])));
-        let pipewire = scope.spawn(|| user_service(host, uid, "pipewire"));
-        let wireplumber = scope.spawn(|| user_service(host, uid, "wireplumber"));
-        let pulse = scope.spawn(|| user_service(host, uid, "pipewire-pulse"));
-        let pw_record = scope.spawn(|| host.executable(PW_RECORD));
-        let pw_play = scope.spawn(|| host.executable(PW_PLAY));
-        let appsrc = scope.spawn(|| host.run(2, "gst-inspect-1.0", &owned(&["appsrc"])));
+        let pipewire = scope.spawn(|| use_pipewire.then(|| user_service(host, uid, "pipewire")));
+        let wireplumber =
+            scope.spawn(|| use_pipewire.then(|| user_service(host, uid, "wireplumber")));
+        let pulse = scope.spawn(|| {
+            (use_pipewire && ctx.is_tx).then(|| user_service(host, uid, "pipewire-pulse"))
+        });
+        let pw_tools = scope.spawn(|| {
+            !use_pipewire
+                || (host.executable(PW_CLI)
+                    && host.executable(PW_DUMP)
+                    && host.executable(WPCTL))
+        });
+        let pw_cat = scope.spawn(|| {
+            !check_pw_cat || (host.executable(PW_RECORD) && host.executable(PW_PLAY))
+        });
+        let gst: Vec<_> = GST_REQUIRED
+            .iter()
+            .map(|&elem| scope.spawn(move || host.run(2, "gst-inspect-1.0", &owned(&[elem]))))
+            .collect();
         let linger = scope.spawn(|| {
-            host.run(
-                2,
-                "loginctl",
-                &owned(&["show-user", &uid.to_string(), "-p", "Linger"]),
-            )
+            use_pipewire.then(|| {
+                host.run(
+                    2,
+                    "loginctl",
+                    &owned(&["show-user", &uid.to_string(), "-p", "Linger"]),
+                )
+            })
         });
         let socket = scope.spawn(|| {
-            host.read_to_string(&format!("/run/user/{uid}/pipewire-0"))
-                .is_some()
+            !use_pipewire
+                || host
+                    .read_to_string(&format!("/run/user/{uid}/pipewire-0"))
+                    .is_some()
         });
-        let quantum = scope.spawn(|| host.read_to_string(QUANTUM_CONF));
-        let latency = scope.spawn(|| host.read_to_string(LATENCY_CONF));
+        let quantum = scope.spawn(|| use_pipewire.then(|| host.read_to_string(QUANTUM_CONF)));
+        let latency = scope.spawn(|| use_pipewire.then(|| host.read_to_string(LATENCY_CONF)));
+        let cards = scope.spawn(|| use_pipewire.then(|| host.read_to_string(ASOUND_CARDS)));
         let limits = scope.spawn(|| host.limits_text());
         let enabled = scope.spawn(|| {
             host.run(
@@ -398,7 +546,7 @@ pub fn inspect(host: &(impl Host + Sync)) -> SetupSnapshot {
         });
         let active =
             scope.spawn(|| host.run(2, "systemctl", &owned(&["is-active", "zvucast-controller"])));
-        let wifi: Vec<_> = ifaces
+        let wifi: Vec<_> = wifi_ifaces
             .iter()
             .map(|iface| {
                 let iface = iface.clone();
@@ -421,12 +569,16 @@ pub fn inspect(host: &(impl Host + Sync)) -> SetupSnapshot {
             pipewire: pipewire.join().expect("pipewire"),
             wireplumber: wireplumber.join().expect("wireplumber"),
             pulse: pulse.join().expect("pipewire-pulse"),
-            pw_tools: pw_record.join().expect("pw-record") && pw_play.join().expect("pw-play"),
-            appsrc: appsrc.join().expect("appsrc"),
+            pw_tools: pw_tools.join().expect("pw-tools"),
+            pw_cat: pw_cat.join().expect("pw-cat"),
+            gst_ok: gst
+                .into_iter()
+                .all(|handle| handle.join().expect("gst").code == Some(0)),
             linger: linger.join().expect("linger"),
             socket: socket.join().expect("socket"),
-            quantum: quantum.join().expect("quantum"),
-            latency: latency.join().expect("latency"),
+            quantum: quantum.join().expect("quantum").flatten(),
+            latency: latency.join().expect("latency").flatten(),
+            cards: cards.join().expect("cards").flatten(),
             limits: limits.join().expect("limits"),
             enabled: enabled.join().expect("enabled"),
             active: active.join().expect("active"),
@@ -440,41 +592,62 @@ pub fn inspect(host: &(impl Host + Sync)) -> SetupSnapshot {
 
     let user = user_name(&probed.passwd, uid);
     let mut setup = Vec::new();
-    let packages = pipewire_command(family, &user, uid);
-    if !is_running(&probed.pipewire) {
-        setup.push(issue("pipewire", packages.clone()));
+    let packages = pipewire_command(family, &user, uid, ctx.is_tx);
+    if let Some(cmd) = probed.pipewire.as_ref() {
+        if !is_running(cmd) {
+            setup.push(pkg_issue("pipewire", packages.clone()));
+        }
     }
-    if !is_running(&probed.wireplumber) {
-        setup.push(issue("wireplumber", packages.clone()));
+    if let Some(cmd) = probed.wireplumber.as_ref() {
+        if !is_running(cmd) {
+            setup.push(pkg_issue("wireplumber", packages.clone()));
+        }
     }
-    if !is_running(&probed.pulse) {
-        setup.push(issue("pipewire-pulse", packages.clone()));
+    if let Some(cmd) = probed.pulse.as_ref() {
+        if !is_running(cmd) {
+            setup.push(pkg_issue("pipewire-pulse", packages.clone()));
+        }
     }
     if !probed.pw_tools {
-        setup.push(issue("pw-cat", packages.clone()));
+        setup.push(pkg_issue("pw-tools", packages.clone()));
     }
-    if probed.appsrc.code != Some(0) {
-        setup.push(issue("gstreamer", gstreamer_command(family)));
+    if !probed.pw_cat {
+        setup.push(pkg_issue("pw-cat", packages.clone()));
     }
-    if !probed.linger.stdout.contains("Linger=yes") {
-        setup.push(issue("linger", linger_command(&user, uid)));
+    if !probed.gst_ok {
+        setup.push(pkg_issue("gstreamer", gstreamer_command(family)));
+    }
+    if let Some(linger) = probed.linger.as_ref() {
+        if !linger.stdout.contains("Linger=yes") {
+            setup.push(issue("linger", linger_command(&user, uid)));
+        }
     }
     if !probed.socket {
-        setup.push(issue("pipewire-socket", packages));
+        setup.push(pkg_issue("pipewire-socket", packages));
     }
-    if !quanta_ok(probed.quantum.as_deref(), probed.latency.as_deref()) {
-        setup.push(issue("pipewire-quantum", quantum_command(&user, uid)));
+    if use_pipewire
+        && !quanta_ok(
+            probed.quantum.as_deref(),
+            probed.latency.as_deref(),
+            probed.cards.as_deref(),
+        )
+    {
+        setup.push(issue(
+            "pipewire-quantum",
+            quantum_command(&user, uid, ctx.is_tx),
+        ));
     }
     if !audio_rtprio_ok(&probed.limits) {
         setup.push(issue("rt-limits", limits_command(&user)));
     }
     for (iface, cmd) in probed.wifi {
-        let iw_missing = matches!(cmd.code, Some(127) | None);
+        let iw_missing = cmd.code == Some(127);
         if iw_missing || cmd.stdout.contains("on") {
-            setup.push(issue(
-                "wifi-powersave",
-                wifi_command(family, &iface, iw_missing),
-            ));
+            let mut item = pkg_issue("wifi-powersave", wifi_command(family, &iface, iw_missing));
+            if item.detail.is_empty() {
+                item.detail = iface;
+            }
+            setup.push(item);
         }
     }
     if probed.enabled.stdout.trim() == "enabled" && !is_running(&probed.active) {
@@ -503,15 +676,17 @@ pub fn inspect(host: &(impl Host + Sync)) -> SetupSnapshot {
 
 struct Probes {
     passwd: Cmd,
-    pipewire: Cmd,
-    wireplumber: Cmd,
-    pulse: Cmd,
+    pipewire: Option<Cmd>,
+    wireplumber: Option<Cmd>,
+    pulse: Option<Cmd>,
     pw_tools: bool,
-    appsrc: Cmd,
-    linger: Cmd,
+    pw_cat: bool,
+    gst_ok: bool,
+    linger: Option<Cmd>,
     socket: bool,
     quantum: Option<String>,
     latency: Option<String>,
+    cards: Option<String>,
     limits: String,
     enabled: Cmd,
     active: Cmd,
@@ -535,8 +710,9 @@ fn user_service(host: &impl Host, uid: u32, service: &str) -> Cmd {
     )
 }
 
-/// `@audio` с rtprio не ниже 95. Строка может лежать в `limits.d`, значение
-/// может быть выше 95: на CachyOS это `@audio - rtprio 99`.
+/// `@audio` или `@pipewire` с rtprio не ниже 95. Строка может лежать в `limits.d`,
+/// значение может быть выше 95: на CachyOS это `@audio - rtprio 99` или
+/// `@pipewire - rtprio 95`.
 fn audio_rtprio_ok(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim();
@@ -544,7 +720,7 @@ fn audio_rtprio_ok(text: &str) -> bool {
             return false;
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 4 || parts[0] != "@audio" || parts[2] != "rtprio" {
+        if parts.len() < 4 || !matches!(parts[0], "@audio" | "@pipewire") || parts[2] != "rtprio" {
             return false;
         }
         if !matches!(parts[1], "-" | "hard" | "soft") {
@@ -571,6 +747,17 @@ fn issue(id: &str, command: String) -> SetupIssue {
         id: id.to_string(),
         command,
         detail: String::new(),
+    }
+}
+
+fn pkg_issue(id: &str, command: Option<String>) -> SetupIssue {
+    match command {
+        Some(command) => issue(id, command),
+        None => SetupIssue {
+            id: id.to_string(),
+            command: String::new(),
+            detail: UNSUPPORTED_OS_DETAIL.to_string(),
+        },
     }
 }
 
@@ -678,6 +865,25 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
+
+        fn agent_unit_text(&self) -> String {
+            let mut chunks = vec![self.unit.clone()];
+            let mut paths: Vec<&String> = self
+                .files
+                .keys()
+                .filter(|path| {
+                    path.starts_with("/etc/systemd/system/zvucast-agent.service.d/")
+                        && path.ends_with(".conf")
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Some(text) = self.files.get(path) {
+                    chunks.push(text.clone());
+                }
+            }
+            chunks.join("\n")
+        }
     }
 
     fn healthy_debian() -> Fake {
@@ -699,6 +905,13 @@ mod tests {
             .insert(QUANTUM_CONF.into(), QUANTUM_BODY.into());
         host.files
             .insert(LATENCY_CONF.into(), LATENCY_BODY.into());
+        host.files.insert(
+            ASOUND_CARDS.into(),
+            " 0 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones\n \
+             1 [sndrpihifiberry]: RPi-simple - snd_rpi_hifiberry_dac\n \
+             2 [CODEC          ]: USB-Audio - USB Audio CODEC\n"
+                .into(),
+        );
         host.files
             .insert("/run/user/1000/pipewire-0".into(), String::new());
         host.answer(
@@ -719,16 +932,19 @@ mod tests {
                 },
             );
         }
-        host.make_exec(PW_RECORD);
-        host.make_exec(PW_PLAY);
-        host.answer(
-            "gst-inspect-1.0",
-            &["appsrc"],
-            Cmd {
-                code: Some(0),
-                stdout: String::new(),
-            },
-        );
+        for bin in [PW_CLI, PW_DUMP, WPCTL, PW_RECORD, PW_PLAY] {
+            host.make_exec(bin);
+        }
+        for elem in GST_REQUIRED {
+            host.answer(
+                "gst-inspect-1.0",
+                &[elem],
+                Cmd {
+                    code: Some(0),
+                    stdout: String::new(),
+                },
+            );
+        }
         host.answer(
             "loginctl",
             &["show-user", "1000", "-p", "Linger"],
@@ -771,8 +987,130 @@ mod tests {
     }
 
     #[test]
+    fn audio_uid_honors_systemd_dropin_and_ignores_comments() {
+        let mut host = healthy_debian();
+        host.files.insert(
+            "/etc/systemd/system/zvucast-agent.service.d/override.conf".into(),
+            "# Environment=XDG_RUNTIME_DIR=/run/user/9999\n\
+             Environment=XDG_RUNTIME_DIR=/run/user/1001\n"
+                .into(),
+        );
+        assert_eq!(audio_uid(&host.agent_unit_text()), 1001);
+        host.files
+            .insert("/run/user/1001/pipewire-0".into(), String::new());
+        host.answer(
+            "getent",
+            &["passwd", "1001"],
+            Cmd {
+                code: Some(0),
+                stdout: "media:x:1001:\n".into(),
+            },
+        );
+        for service in ["pipewire", "wireplumber", "pipewire-pulse"] {
+            host.answer(
+                "systemctl",
+                &["--machine=1001@", "--user", "is-active", service],
+                Cmd {
+                    code: Some(0),
+                    stdout: "active\n".into(),
+                },
+            );
+        }
+        host.answer(
+            "loginctl",
+            &["show-user", "1001", "-p", "Linger"],
+            Cmd {
+                code: Some(0),
+                stdout: "Linger=yes\n".into(),
+            },
+        );
+        assert!(inspect(&host).setup.is_empty());
+    }
+
+    #[test]
+    fn alsa_backend_skips_pipewire_checks() {
+        let mut host = healthy_debian();
+        host.files.remove(QUANTUM_CONF);
+        host.files.remove(LATENCY_CONF);
+        host.files.remove("/run/user/1000/pipewire-0");
+        for bin in [PW_CLI, PW_DUMP, WPCTL, PW_RECORD, PW_PLAY] {
+            host.unset_exec(bin);
+        }
+        for service in ["pipewire", "wireplumber", "pipewire-pulse"] {
+            host.answer(
+                "systemctl",
+                &["--machine=1000@", "--user", "is-active", service],
+                Cmd {
+                    code: Some(3),
+                    stdout: "inactive\n".into(),
+                },
+            );
+        }
+        host.answer(
+            "loginctl",
+            &["show-user", "1000", "-p", "Linger"],
+            Cmd {
+                code: Some(0),
+                stdout: "Linger=no\n".into(),
+            },
+        );
+        let ctx = InspectCtx {
+            backend: Backend::Alsa,
+            is_tx: false,
+            active_iface: None,
+        };
+        let snap = inspect_with(&host, &ctx);
+        assert!(snap.setup.is_empty(), "unexpected issues: {:?}", snap.setup);
+    }
+
+    #[test]
+    fn rx_only_node_does_not_require_pipewire_pulse() {
+        let mut host = healthy_debian();
+        host.answer(
+            "systemctl",
+            &["--machine=1000@", "--user", "is-active", "pipewire-pulse"],
+            Cmd {
+                code: Some(3),
+                stdout: "inactive\n".into(),
+            },
+        );
+        let ctx = InspectCtx {
+            backend: Backend::PipeWire,
+            is_tx: false,
+            active_iface: None,
+        };
+        let snap = inspect_with(&host, &ctx);
+        assert!(
+            snap.setup.iter().all(|i| i.id != "pipewire-pulse"),
+            "unexpected pipewire-pulse issue on rx-only node"
+        );
+        let cmd = pipewire_command(Family::Apt, "audio", 1000, false).unwrap();
+        assert!(!cmd.contains("pipewire-pulse"));
+        let qcmd = quantum_command("audio", 1000, false);
+        assert!(!qcmd.contains("pipewire-pulse"));
+    }
+
+    #[test]
     fn installed_quanta_are_not_a_problem() {
         let host = healthy_debian();
+        assert!(inspect(&host)
+            .setup
+            .iter()
+            .all(|issue| issue.id != "pipewire-quantum"));
+    }
+
+    #[test]
+    fn non_pi_host_only_requires_base_latency_rule() {
+        let mut host = healthy_debian();
+        host.files.insert(
+            ASOUND_CARDS.into(),
+            " 0 [Generic        ]: HDA-Intel - HD-Audio Generic\n".into(),
+        );
+        host.files.insert(
+            LATENCY_CONF.into(),
+            "api.alsa.period-size = 128\napi.alsa.headroom = 0\napi.alsa.disable-batch = true\n"
+                .into(),
+        );
         assert!(inspect(&host)
             .setup
             .iter()
@@ -812,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn latency_without_headphone_rule_is_reported() {
+    fn latency_without_headphone_rule_is_reported_when_card_present() {
         let mut host = healthy_debian();
         host.files.insert(
             LATENCY_CONF.into(),
@@ -824,7 +1162,7 @@ mod tests {
             .into_iter()
             .find(|issue| issue.id == "pipewire-quantum")
             .expect("stale latency drop");
-        let command = quantum_command("audio", 1000);
+        let command = quantum_command("audio", 1000, true);
         assert_eq!(issue.command, command);
         assert!(
             command.contains("sudo tee -- /etc/pipewire/pipewire.conf.d/99-zvucast-quantum.conf")
@@ -880,13 +1218,19 @@ mod tests {
     }
 
     #[test]
-    fn pipewire_group_rtprio_does_not_cover_audio() {
+    fn pipewire_group_rtprio_also_satisfies_rt_limits() {
         let mut host = healthy_debian();
         host.files
             .insert("/etc/security/limits.conf".into(), "# none\n".into());
         host.files.insert(
             "/etc/security/limits.d/25-pw-rlimits.conf".into(),
             "@pipewire   - rtprio  95\n".into(),
+        );
+        assert!(!inspect(&host).setup.iter().any(|i| i.id == "rt-limits"));
+
+        host.files.insert(
+            "/etc/security/limits.d/25-pw-rlimits.conf".into(),
+            "@pipewire - rtprio 80\n".into(),
         );
         assert!(inspect(&host).setup.iter().any(|i| i.id == "rt-limits"));
     }
@@ -904,7 +1248,10 @@ mod tests {
         );
         let snap = inspect(&host);
         let issue = snap.setup.iter().find(|i| i.id == "pipewire").unwrap();
-        assert_eq!(issue.command, pipewire_command(Family::Apt, "audio", 1000));
+        assert_eq!(
+            Some(issue.command.clone()),
+            pipewire_command(Family::Apt, "audio", 1000, true)
+        );
         assert!(issue.detail.is_empty());
     }
 
@@ -923,23 +1270,38 @@ mod tests {
         let snap = inspect(&host);
         let issue = snap.setup.iter().find(|i| i.id == "pipewire").unwrap();
         assert_eq!(
-            issue.command,
-            pipewire_command(Family::Pacman, "audio", 1000)
+            Some(issue.command.clone()),
+            pipewire_command(Family::Pacman, "audio", 1000, true)
         );
     }
 
     #[test]
-    fn both_families_refuse_package_commands() {
+    fn both_families_emit_unsupported_os_detail_without_command() {
         assert_eq!(family_of("ID=debian\nID_LIKE=arch\n"), Family::Other);
-        assert_eq!(
-            pipewire_command(Family::Other, "audio", 1000),
-            PKG_UNSUPPORTED
+        assert_eq!(pipewire_command(Family::Other, "audio", 1000, true), None);
+        assert_eq!(gstreamer_command(Family::Other), None);
+
+        let mut host = healthy_debian();
+        host.set_os("ID=alpine\n");
+        host.answer(
+            "gst-inspect-1.0",
+            &["appsrc"],
+            Cmd {
+                code: Some(1),
+                stdout: String::new(),
+            },
         );
-        assert_eq!(gstreamer_command(Family::Other), PKG_UNSUPPORTED);
+        let issue = inspect(&host)
+            .setup
+            .into_iter()
+            .find(|i| i.id == "gstreamer")
+            .unwrap();
+        assert_eq!(issue.command, "");
+        assert_eq!(issue.detail, UNSUPPORTED_OS_DETAIL);
     }
 
     #[test]
-    fn soloist_codes() {
+    fn soloist_codes_and_cleanup() {
         let mut host = healthy_debian();
         host.make_exec("/usr/local/bin/soloist");
         host.answer(
@@ -973,10 +1335,10 @@ mod tests {
         assert_eq!(inspect(&host).soloist, SoloistState::Failed);
 
         host.unset_exec("/usr/local/bin/soloist");
-        assert_eq!(inspect(&host).soloist, SoloistState::Missing);
-        assert!(inspect(&host)
-            .soloist_command
-            .contains("soloist_release_x86_64"));
+        let snap = inspect(&host);
+        assert_eq!(snap.soloist, SoloistState::Missing);
+        assert!(snap.soloist_command.contains("soloist_release_x86_64"));
+        assert!(snap.soloist_command.contains("rm -rf \"$tmp\""));
     }
 
     #[test]
@@ -987,9 +1349,13 @@ mod tests {
     }
 
     #[test]
-    fn wifi_rows_follow_the_iface() {
+    fn wifi_rows_follow_the_iface_and_skip_when_wired_or_down() {
         let mut host = healthy_debian();
         host.set_wireless(vec!["wlan1".into(), "wlan0".into()]);
+        host.files
+            .insert("/sys/class/net/wlan0/operstate".into(), "up\n".into());
+        host.files
+            .insert("/sys/class/net/wlan1/operstate".into(), "down\n".into());
         host.answer(
             "iw",
             &["dev", "wlan0", "get", "power_save"],
@@ -1003,7 +1369,7 @@ mod tests {
             &["dev", "wlan1", "get", "power_save"],
             Cmd {
                 code: Some(0),
-                stdout: "Power save: off\n".into(),
+                stdout: "Power save: on\n".into(),
             },
         );
         let rows: Vec<_> = inspect(&host)
@@ -1012,12 +1378,39 @@ mod tests {
             .filter(|i| i.id == "wifi-powersave")
             .collect();
         assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].detail, "wlan0");
         assert!(rows[0].command.contains("wlan0"));
+        assert!(rows[0].command.contains("wifi-powersave-off.conf"));
         assert!(!rows[0].command.contains("apt-get"));
+
+        // При активном проводном интерфейсе Wi-Fi powersave не проверяется.
+        let wired_ctx = InspectCtx {
+            backend: Backend::PipeWire,
+            is_tx: true,
+            active_iface: Some("eth0".into()),
+        };
+        assert!(inspect_with(&host, &wired_ctx)
+            .setup
+            .iter()
+            .all(|i| i.id != "wifi-powersave"));
+
+        // При активном Wi-Fi проверяется именно активный интерфейс.
+        let wifi_ctx = InspectCtx {
+            backend: Backend::PipeWire,
+            is_tx: true,
+            active_iface: Some("wlan0".into()),
+        };
+        let active_rows: Vec<_> = inspect_with(&host, &wifi_ctx)
+            .setup
+            .into_iter()
+            .filter(|i| i.id == "wifi-powersave")
+            .collect();
+        assert_eq!(active_rows.len(), 1);
+        assert_eq!(active_rows[0].detail, "wlan0");
     }
 
     #[test]
-    fn missing_iw_prefixes_the_package() {
+    fn missing_iw_prefixes_the_package_but_timeout_does_not() {
         let mut host = healthy_debian();
         host.set_wireless(vec!["wlan0".into()]);
         host.answer(
@@ -1036,11 +1429,25 @@ mod tests {
         assert!(row
             .command
             .starts_with("sudo apt-get install -y iw && sudo iw dev wlan0 set power_save off"));
+        assert_eq!(row.detail, "wlan0");
+
+        host.answer(
+            "iw",
+            &["dev", "wlan0", "get", "power_save"],
+            Cmd {
+                code: None,
+                stdout: String::new(),
+            },
+        );
+        assert!(inspect(&host)
+            .setup
+            .iter()
+            .all(|i| i.id != "wifi-powersave"));
     }
 
     #[test]
-    fn alsa_and_pipewiresrc_are_not_required() {
-        let host = healthy_debian();
+    fn alsa_and_pipewiresrc_are_not_required_but_good_plugins_are() {
+        let mut host = healthy_debian();
         let snap = inspect(&host);
         let starts = host.starts.lock().expect("starts");
         assert!(!starts.iter().any(|(name, args, _)| {
@@ -1050,19 +1457,56 @@ mod tests {
                     Some("alsasrc" | "pipewiresrc")
                 )
         }));
+        drop(starts);
         assert!(!snap.setup.iter().any(|issue| issue.id == "gstreamer"));
+
+        host.answer(
+            "gst-inspect-1.0",
+            &["rtpL16pay"],
+            Cmd {
+                code: Some(1),
+                stdout: String::new(),
+            },
+        );
+        assert!(inspect(&host).setup.iter().any(|i| i.id == "gstreamer"));
     }
 
     #[test]
-    fn missing_pw_tool_uses_the_pipewire_command() {
+    fn pw_tools_required_everywhere_pw_cat_only_on_armv7() {
         let mut host = healthy_debian();
+        // На x86_64/aarch64 отсутствие pw-record/pw-play не проблема.
         host.unset_exec(PW_RECORD);
-        let snap = inspect(&host);
-        let issue = snap.setup.iter().find(|i| i.id == "pw-cat").unwrap();
-        assert_eq!(issue.command, pipewire_command(Family::Apt, "audio", 1000));
-        host.make_exec(PW_RECORD);
         host.unset_exec(PW_PLAY);
+        assert!(inspect(&host).setup.iter().all(|i| i.id != "pw-cat"));
+
+        // А отсутствие pw-cli / pw-dump / wpctl — проблема на любой архитектуре.
+        host.unset_exec(WPCTL);
+        let issue = inspect(&host)
+            .setup
+            .into_iter()
+            .find(|i| i.id == "pw-tools")
+            .unwrap();
+        assert_eq!(
+            Some(issue.command),
+            pipewire_command(Family::Apt, "audio", 1000, true)
+        );
+
+        // На armv7l pw-record/pw-play обязательны.
+        host.make_exec(WPCTL);
+        host.set_uname("armv7l");
+        let issue = inspect(&host)
+            .setup
+            .into_iter()
+            .find(|i| i.id == "pw-cat")
+            .unwrap();
+        assert_eq!(
+            Some(issue.command),
+            pipewire_command(Family::Apt, "audio", 1000, true)
+        );
+        host.make_exec(PW_RECORD);
         assert!(inspect(&host).setup.iter().any(|i| i.id == "pw-cat"));
+        host.make_exec(PW_PLAY);
+        assert!(inspect(&host).setup.iter().all(|i| i.id != "pw-cat"));
     }
 
     #[test]
@@ -1085,28 +1529,14 @@ mod tests {
             },
         );
         let snap = inspect(&host);
-        assert_eq!(
-            snap.setup
-                .iter()
-                .find(|i| i.id == "gstreamer")
-                .unwrap()
-                .command,
-            gstreamer_command(Family::Apt)
-        );
-        assert!(!snap
-            .setup
-            .iter()
-            .find(|i| i.id == "gstreamer")
+        let gst = snap.setup.iter().find(|i| i.id == "gstreamer").unwrap();
+        assert_eq!(Some(gst.command.clone()), gstreamer_command(Family::Apt));
+        assert!(!gst.command.contains("alsa"));
+        assert!(!gst.command.contains("pipewire"));
+        assert!(!gst.command.contains("plugins-bad"));
+        assert!(!gstreamer_command(Family::Pacman)
             .unwrap()
-            .command
-            .contains("alsa"));
-        assert!(!snap
-            .setup
-            .iter()
-            .find(|i| i.id == "gstreamer")
-            .unwrap()
-            .command
-            .contains("pipewire"));
+            .contains("plugins-bad"));
         assert_eq!(
             snap.setup
                 .iter()
