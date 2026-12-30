@@ -284,16 +284,51 @@ impl Registry {
         }
     }
 
-    /// Последняя tx-телеметрия: возраст от `now`, играет ли пайплайн, rms_l, rms_r.
+    /// Последняя tx-телеметрия: момент прихода, возраст от `now`, играет ли пайплайн, rms_l, rms_r.
     /// Нет узла, кадра или tx-половины → None.
-    pub fn tx_sample(&self, node_id: &str, now: Instant) -> Option<(Duration, bool, f64, f64)> {
+    pub fn tx_sample_at(
+        &self,
+        node_id: &str,
+        now: Instant,
+    ) -> Option<(Instant, Duration, bool, f64, f64)> {
         let (at, telem) = self.nodes.get(node_id)?.last_telem.as_ref()?;
         let tx = telem.tx.as_ref()?;
         Some((
+            *at,
             now.saturating_duration_since(*at),
             tx.state == PipelineState::Playing,
             tx.rms_l,
             tx.rms_r,
+        ))
+    }
+
+    /// Последняя tx-телеметрия: возраст от `now`, играет ли пайплайн, rms_l, rms_r.
+    /// Нет узла, кадра или tx-половины → None.
+    pub fn tx_sample(&self, node_id: &str, now: Instant) -> Option<(Duration, bool, f64, f64)> {
+        let (_, age, playing, l, r) = self.tx_sample_at(node_id, now)?;
+        Some((age, playing, l, r))
+    }
+
+    /// Уровень вида в зоне: момент прихода, возраст от `now`, играет ли хвост, rms_l, rms_r.
+    /// Нет узла, кадра или этой пары зона+вид → None. С tx-парой не смешивается.
+    pub fn feed_sample_at(
+        &self,
+        node_id: &str,
+        zone_id: &str,
+        kind: FeedKind,
+        now: Instant,
+    ) -> Option<(Instant, Duration, bool, f64, f64)> {
+        let (at, telem) = self.nodes.get(node_id)?.last_telem.as_ref()?;
+        let feed = telem
+            .feeds
+            .iter()
+            .find(|level| level.zone_id == zone_id && level.kind == kind)?;
+        Some((
+            *at,
+            now.saturating_duration_since(*at),
+            feed.state == PipelineState::Playing,
+            feed.rms_l,
+            feed.rms_r,
         ))
     }
 
@@ -306,17 +341,8 @@ impl Registry {
         kind: FeedKind,
         now: Instant,
     ) -> Option<(Duration, bool, f64, f64)> {
-        let (at, telem) = self.nodes.get(node_id)?.last_telem.as_ref()?;
-        let feed = telem
-            .feeds
-            .iter()
-            .find(|level| level.zone_id == zone_id && level.kind == kind)?;
-        Some((
-            now.saturating_duration_since(*at),
-            feed.state == PipelineState::Playing,
-            feed.rms_l,
-            feed.rms_r,
-        ))
+        let (_, age, playing, l, r) = self.feed_sample_at(node_id, zone_id, kind, now)?;
+        Some((age, playing, l, r))
     }
 
     /// Событие от узла (AgentMsg::Event, по node_id). Неизвестный узел — warn,

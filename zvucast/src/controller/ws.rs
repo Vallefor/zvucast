@@ -165,10 +165,12 @@ async fn handle_socket(socket: WebSocket, st: AppState, ip: String) {
                 Some((line, n.amp_invert))
             })
         };
+        let amp_on = st.amp_drive.lock().await.get(&node_id).copied().unwrap_or(false);
         let mut reg = st.reg.lock().await;
         push_playback_target(&mut reg, &node_id, &owned.1);
         if let Some((line, invert)) = amp {
             let _ = reg.send_cmd(&node_id, CtlMsg::SetAmpGpio { line: Some(line), invert });
+            let _ = reg.send_cmd(&node_id, CtlMsg::SetAmpDrive { on: amp_on });
         }
     }
 

@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use zproto::{BranchChannelMap, ChannelMap, CtlMsg, Endpoint, FeedSend, ZoneEndpoints};
+use zproto::{BranchChannelMap, ChanSel, ChannelMap, CtlMsg, Endpoint, FeedSend, ZoneEndpoints};
 
+use crate::inputs::InputPref;
 use crate::registry::{Registry, RegistryError};
 use crate::silence::{
-    classify, fold_samples, source_has_music, AmpFollow, Sample, SilenceBook, ZoneTick,
+    amp_release_for, classify, fold_samples, source_has_music_channels, AmpFollow, Sample,
+    SilenceBook, ZoneTick, AMP_RELEASE,
 };
 use crate::state::{
     assignment, owner_ids, owner_maps, zone_groups, State as MasterState, Zone, ZoneSource,
@@ -14,7 +16,7 @@ use crate::state::{
 
 use super::zones::{
     active_feed_names, feed_flag, feed_flags_of, feeds_cmd, mix_ports_for, node_online,
-    speaker_jb_ms, zone_channel_cmd, FeedSnap,
+    speaker_jb_ms, zone_channel_cmd, FeedFlags, FeedSnap,
 };
 use super::{AppState, PUSH_DEBOUNCE};
 
@@ -71,16 +73,23 @@ pub fn spawn_silence_ticker(state: AppState) -> tokio::task::JoinHandle<()> {
         loop {
             tick.tick().await;
             let now = Instant::now();
-            let (zones, targets) = {
+            let (zones, targets, output_prefs, feed_flags) = {
                 let store = state.store.lock().await;
                 let st = store.state();
-                (st.zones.clone(), amp_targets(st))
+                let output_prefs: HashMap<String, Vec<InputPref>> = st
+                    .nodes
+                    .iter()
+                    .map(|(id, n)| (id.clone(), n.outputs.clone()))
+                    .collect();
+                (st.zones.clone(), amp_targets(st), output_prefs, feed_flags_of(st))
             };
+            let zone_by_id: HashMap<&str, &Zone> =
+                zones.iter().map(|z| (z.id.as_str(), z)).collect();
             let mut ticks = Vec::new();
+            let mut next_amp_drive: HashMap<String, bool> = HashMap::new();
             {
                 let mut reg = state.reg.lock().await;
                 let hello = reg.hello_seqs();
-                let mut zone_music: HashMap<String, bool> = HashMap::new();
                 for z in &zones {
                     let samples: Vec<Sample> = z
                         .zone_sources()
@@ -101,7 +110,6 @@ pub fn spawn_silence_ticker(state: AppState) -> tokio::task::JoinHandle<()> {
                         })
                         .collect();
                     let sample = fold_samples(&samples);
-                    zone_music.insert(z.id.clone(), zone_has_music(&reg, z, now));
                     ticks.push(ZoneTick {
                         id: z.id.clone(),
                         active: z.active,
@@ -112,24 +120,36 @@ pub fn spawn_silence_ticker(state: AppState) -> tokio::task::JoinHandle<()> {
                 let mut live: HashSet<String> = HashSet::new();
                 for (id, zone_id) in &targets {
                     live.insert(id.clone());
-                    let music = zone_id
-                        .as_ref()
-                        .and_then(|zone| zone_music.get(zone))
-                        .copied()
-                        .unwrap_or(false);
-                    let on = amp_follow.entry(id.clone()).or_default().step(now, music);
+                    let owner = zone_id
+                        .as_deref()
+                        .and_then(|zid| zone_by_id.get(zid).copied());
+                    let prefs = output_prefs.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                    let music_at = owner.and_then(|z| {
+                        speaker_music_at(&reg, z, id, prefs, &feed_flags, now)
+                    });
+                    let release = owner
+                        .map(|z| amp_release_for(z.silence_timeout_s))
+                        .unwrap_or(AMP_RELEASE);
+                    let on = amp_follow
+                        .entry(id.clone())
+                        .or_default()
+                        .step(now, music_at, release);
+                    next_amp_drive.insert(id.clone(), on);
                     let fresh = amp_hello.get(id) != hello.get(id);
                     if amp_sent.get(id) == Some(&on) && !fresh {
                         continue;
                     }
                     match reg.send_cmd(id, CtlMsg::SetAmpDrive { on }) {
-                        Ok(()) => tracing::info!(node = id, on, "усилитель по музыке источника"),
+                        Ok(()) => {
+                            amp_sent.insert(id.clone(), on);
+                            tracing::info!(node = id, on, "усилитель по музыке источника");
+                        }
                         Err(RegistryError::Closed) => {
+                            amp_sent.remove(id);
                             reg.mark_offline(id);
                         }
                         Err(e) => tracing::warn!(node = id, "усилитель не доставлен: {e}"),
                     }
-                    amp_sent.insert(id.clone(), on);
                 }
                 let gone: Vec<String> = amp_sent
                     .keys()
@@ -144,6 +164,7 @@ pub fn spawn_silence_ticker(state: AppState) -> tokio::task::JoinHandle<()> {
                 }
                 amp_hello = hello;
             }
+            *state.amp_drive.lock().await = next_amp_drive;
             let held = book.recompute(now, &ticks);
             let mut slot = state.silence_holds.lock().await;
             if *slot != held {
@@ -155,24 +176,81 @@ pub fn spawn_silence_ticker(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Музыка на источнике зоны: любой канал не тише порога.
-/// Состояние «Старт» в замер не входит.
-fn zone_has_music(reg: &Registry, zone: &Zone, now: Instant) -> bool {
+/// Свежайшая метка телеметрии среди реально заведённых на колонку источников
+/// зоны, где есть музыка (не тише порога) в слушаемых колонкой каналах.
+/// Выключенный вид, заглушённый источник (`source_maps`/`maps`) и выключенные
+/// выходы колонки исключаются. Состояние «Старт» в замер не входит.
+fn speaker_music_at(
+    reg: &Registry,
+    zone: &Zone,
+    member: &str,
+    output_prefs: &[InputPref],
+    feed_flags: &HashMap<String, FeedFlags>,
+    now: Instant,
+) -> Option<Instant> {
     if !zone.active {
-        return false;
+        return None;
     }
-    zone.zone_sources().iter().any(|src| {
-        let got = match src {
-            ZoneSource::Line(id) => reg.tx_sample(id, now),
-            ZoneSource::Feed { node_id, kind } => reg.feed_sample(node_id, &zone.id, *kind, now),
-        };
-        match got {
-            Some((age, _started, rms_l, rms_r)) => {
-                source_has_music(age, rms_l, rms_r, zone.silence_threshold_db)
-            }
-            None => false,
+    let sources: Vec<ZoneSource> = {
+        let list = zone.zone_sources();
+        if list.is_empty() {
+            zone.source_ids().into_iter().map(ZoneSource::Line).collect()
+        } else {
+            list
         }
-    })
+    };
+    let found = reg.playback_outputs(member);
+    let found = if found.is_empty() {
+        crate::inputs::fallback_outputs()
+    } else {
+        found
+    };
+    let views = crate::inputs::merge_outputs(&found, output_prefs);
+    let fallback = zone.maps.get(member).copied().unwrap_or_default();
+
+    let mut freshest: Option<Instant> = None;
+    for src in &sources {
+        if let ZoneSource::Feed { node_id, kind } = src {
+            if !feed_flag(feed_flags, node_id, *kind) {
+                continue;
+            }
+        }
+        let stored = zone
+            .source_maps
+            .get(member)
+            .and_then(|by| by.get(&src.key()))
+            .copied();
+        let raw_map = match src {
+            ZoneSource::Line(_) => stored.unwrap_or(fallback),
+            ZoneSource::Feed { .. } => stored.unwrap_or_default(),
+        };
+        let map = crate::inputs::mask_disabled_outputs(raw_map, &views);
+        let listen_l = map.out_l == Some(ChanSel::L) || map.out_r == Some(ChanSel::L);
+        let listen_r = map.out_l == Some(ChanSel::R) || map.out_r == Some(ChanSel::R);
+        if !listen_l && !listen_r {
+            continue;
+        }
+        let got = match src {
+            ZoneSource::Line(id) => reg.tx_sample_at(id, now),
+            ZoneSource::Feed { node_id, kind } => reg.feed_sample_at(node_id, &zone.id, *kind, now),
+        };
+        if let Some((at, age, _started, rms_l, rms_r)) = got {
+            if source_has_music_channels(
+                age,
+                rms_l,
+                rms_r,
+                zone.silence_threshold_db,
+                listen_l,
+                listen_r,
+            ) {
+                freshest = Some(match freshest {
+                    Some(prev) => prev.max(at),
+                    None => at,
+                });
+            }
+        }
+    }
+    freshest
 }
 
 /// Колонки с линией усилителя и зона-владелец, если она активна.

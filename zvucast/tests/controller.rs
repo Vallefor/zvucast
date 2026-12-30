@@ -3407,9 +3407,12 @@ async fn amp_gpio_reaches_only_a_node_that_plays() {
     assert!(seen, "hello не принёс линию усилителя");
 }
 
-/// Усилитель колонки смотрит на музыку источника, не на «Старт».
-/// Громкий правый канал при остановленном пайплайне включает выход.
-/// Тишина короче 5 минут его не гасит.
+/// Усилитель колонки смотрит на музыку источника, не на «Старт»:
+/// - одиночный короткий всплеск (< 2 с) не включает усилитель;
+/// - музыка длиннее 2 с в любом слушаемом канале включает усилитель;
+/// - тишина короче таймаута его не гасит, а после таймаута — гасит,
+///   даже если посреди тишины был короткий фантомный всплеск;
+/// - заглушённый на колонке канал не держит усилитель включённым.
 #[tokio::test]
 async fn amp_follows_source_music_on_any_channel() {
     let path = temp_state_path("amp-music");
@@ -3425,29 +3428,68 @@ async fn amp_follows_source_music_on_any_channel() {
     let (status, zone) = create_zone(port, r#"{"name":"Зал","tx":"mic","members":["spk"]}"#).await;
     assert_eq!(status, 200, "{zone}");
     let id = zone["id"].as_str().unwrap();
+    // Короткий таймаут тишины для быстрой проверки выключения (3 с).
+    let (status, body) = http_body(
+        port,
+        "PATCH",
+        &format!("/api/zones/{id}"),
+        r#"{"silence_timeout_s":3}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
     let (status, _) = http(port, "POST", &format!("/api/zones/{id}/start")).await;
     assert_eq!(status, 200);
     let (status, body) = http_body(port, "PATCH", "/api/nodes/spk", r#"{"amp_gpio":17}"#).await;
     assert_eq!(status, 200, "{body}");
 
+    // Одиночный фантомный всплеск (< 2 с) не должен включать усилитель.
     mic.send_tx_state(PipelineState::Stopped, -90.0, -20.0).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    mic.send_tx_state(PipelineState::Stopped, -90.0, -90.0).await;
     assert!(
-        wait_amp_drive(&mut spk, true, 4).await,
-        "музыка в правом канале без старта не включила усилитель"
+        !wait_amp_drive(&mut spk, true, 2).await,
+        "короткий всплеск < 2 с не должен включать усилитель"
     );
 
-    mic.send_tx_state(PipelineState::Playing, -90.0, -90.0).await;
-    let quiet = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < quiet {
-        let left = quiet.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(left, spk.recv_ctl()).await {
-            Ok(CtlMsg::SetAmpDrive { on: false }) => {
-                panic!("тишина короче 5 минут погасила усилитель")
-            }
-            Ok(_) => continue,
-            Err(_) => break,
-        }
+    // Непрерывная музыка в правом канале > 2 с (без «Старт») включает усилитель.
+    for _ in 0..4 {
+        mic.send_tx_state(PipelineState::Stopped, -90.0, -20.0).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
     }
+    assert!(
+        wait_amp_drive(&mut spk, true, 3).await,
+        "музыка в правом канале > 2 с без старта не включила усилитель"
+    );
+
+    // Тишина с одиночным фантомным всплеском < 2 с: усилитель всё равно гаснет.
+    mic.send_tx_state(PipelineState::Playing, -90.0, -90.0).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    mic.send_tx_state(PipelineState::Playing, -90.0, -20.0).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    mic.send_tx_state(PipelineState::Playing, -90.0, -90.0).await;
+    assert!(
+        wait_amp_drive(&mut spk, false, 6).await,
+        "тишина после таймаута должна погасить усилитель несмотря на короткий всплеск"
+    );
+
+    // Заглушаем правый канал на колонке (оставляем только левый): громкий правый
+    // больше не должен включать усилитель этой колонки.
+    let (status, body) = http_body(
+        port,
+        "PATCH",
+        &format!("/api/zones/{id}"),
+        r#"{"maps":{"spk":{"out_l":"l","out_r":null}}}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for _ in 0..4 {
+        mic.send_tx_state(PipelineState::Playing, -90.0, -20.0).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    assert!(
+        !wait_amp_drive(&mut spk, true, 2).await,
+        "немаршрутизируемый правый канал не должен включать усилитель"
+    );
     drop(mic);
 }
 

@@ -434,6 +434,7 @@ pub(super) async fn patch_node(
         None
     };
     let held = st.silence_holds.lock().await.clone();
+    let amp_on = st.amp_drive.lock().await.get(&node_id).copied().unwrap_or(false);
     {
         let mut reg = st.reg.lock().await;
         if let Some((zones, soloist, sendspin, snap)) = zones_cmd {
@@ -464,7 +465,11 @@ pub(super) async fn patch_node(
             );
         }
         if let Some(cmd) = amp_cmd {
+            let has_line = matches!(cmd, CtlMsg::SetAmpGpio { line: Some(_), .. });
             let _ = reg.send_cmd(&node_id, cmd);
+            if has_line {
+                let _ = reg.send_cmd(&node_id, CtlMsg::SetAmpDrive { on: amp_on });
+            }
         }
     }
     let reg = st.reg.lock().await;

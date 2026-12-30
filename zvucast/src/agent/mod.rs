@@ -474,8 +474,8 @@ mod tests {
         let _ = runner.pipeline().state(gstreamer::ClockTime::from_seconds(2));
         let after = runner.feed_levels(&feeds);
         assert_eq!(after[0].state, PipelineState::Playing, "ветка собрана и играет");
-        assert_eq!(after[0].rms_l, -90.0, "нет сигнала — тихий уровень, не 0");
-        assert_eq!(after[0].rms_r, -90.0);
+        assert_eq!(after[0].rms_l, -700.0, "нет сигнала — тихий уровень, не 0");
+        assert_eq!(after[0].rms_r, -700.0);
         let (bus_tx, _bus_rx) = std::sync::mpsc::channel();
         runner.spawn_bus_watch(bus_tx);
         let feed_src = runner

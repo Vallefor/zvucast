@@ -13,7 +13,7 @@ use crate::discovery::{query_bound, DISCOVERY_PORT};
 use crate::setup::SetupSnapshot;
 use crate::uplink::ActiveLink;
 
-const TELEM_PERIOD: Duration = Duration::from_secs(2);
+const TELEM_PERIOD: Duration = Duration::from_secs(1);
 const BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Таймаут discovery-запроса перед dial'ом.

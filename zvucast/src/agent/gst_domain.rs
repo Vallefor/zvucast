@@ -1076,8 +1076,8 @@ pub(super) fn gst_domain(params: GstDomainParams) {
                         }
                         Some(n) => tracing::warn!("SetAmpGpio: линия {n} вне 2..=27"),
                         None => {
-                            amp.set_invert(false);
                             amp.set_line(None);
+                            amp.set_invert(false);
                         }
                     }
                 }

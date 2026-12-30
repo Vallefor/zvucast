@@ -27,9 +27,9 @@ pub fn level_high(playing: bool, invert: bool) -> bool {
 }
 
 trait LineDrive {
-    fn request(&mut self, line: u32) -> Result<(), String>;
+    fn request(&mut self, line: u32, initial_high: bool) -> Result<(), String>;
     fn set(&mut self, high: bool) -> Result<(), String>;
-    fn release(&mut self);
+    fn release(&mut self, idle_high: bool);
     fn is_open(&self) -> bool;
 }
 
@@ -54,12 +54,13 @@ impl<L: LineDrive> AmpDrive<L> {
         if self.chosen == next && (next.is_none() || self.line.is_open()) {
             return;
         }
-        self.line.release();
-        self.high = false;
+        let idle = level_high(false, self.invert);
+        self.line.release(idle);
+        self.high = idle;
         self.warned = false;
         self.chosen = next;
         if let Some(n) = next {
-            if let Err(e) = self.line.request(n) {
+            if let Err(e) = self.line.request(n, idle) {
                 tracing::warn!("gpio {n}: {e}");
                 self.warned = true;
             }
@@ -96,7 +97,7 @@ pub struct Amp {
 
 impl Amp {
     pub fn new() -> Self {
-        Self { drive: AmpDrive::new(LinuxLine { fd: None }) }
+        Self { drive: AmpDrive::new(LinuxLine { fd: None, idle_high: false }) }
     }
 
     pub fn set_line(&mut self, line: Option<u32>) {
@@ -124,12 +125,14 @@ impl Drop for Amp {
 
 struct LinuxLine {
     fd: Option<OwnedFd>,
+    idle_high: bool,
 }
 
 impl LineDrive for LinuxLine {
-    fn request(&mut self, line: u32) -> Result<(), String> {
-        self.release();
-        let fd = request_output(line).map_err(|e| e.to_string())?;
+    fn request(&mut self, line: u32, initial_high: bool) -> Result<(), String> {
+        self.release(self.idle_high);
+        let fd = request_output(line, initial_high).map_err(|e| e.to_string())?;
+        self.idle_high = initial_high;
         self.fd = Some(fd);
         Ok(())
     }
@@ -141,9 +144,10 @@ impl LineDrive for LinuxLine {
         set_level(fd.as_raw_fd(), high).map_err(|e| e.to_string())
     }
 
-    fn release(&mut self) {
+    fn release(&mut self, idle_high: bool) {
+        self.idle_high = idle_high;
         if self.fd.is_some() {
-            let _ = self.set(false);
+            let _ = self.set(idle_high);
             self.fd = None;
         }
     }
@@ -155,7 +159,7 @@ impl LineDrive for LinuxLine {
 
 impl Drop for LinuxLine {
     fn drop(&mut self) {
-        self.release();
+        self.release(self.idle_high);
     }
 }
 
@@ -199,7 +203,7 @@ struct LineValues {
     mask: u64,
 }
 
-fn request_output(line: u32) -> io::Result<OwnedFd> {
+fn request_output(line: u32, initial_high: bool) -> io::Result<OwnedFd> {
     let chip = OpenOptions::new().read(true).write(true).open(CHIP)?;
     let mut req = LineRequest {
         offsets: [0; 64],
@@ -222,7 +226,7 @@ fn request_output(line: u32) -> io::Result<OwnedFd> {
     let name = b"zvucast-amp";
     req.consumer[..name.len()].copy_from_slice(name);
     req.config.attrs[0].attr.id = ATTR_OUTPUT_VALUES;
-    req.config.attrs[0].attr.values = 0;
+    req.config.attrs[0].attr.values = u64::from(initial_high);
     req.config.attrs[0].mask = 1;
     let rc = unsafe { libc::ioctl(chip.as_raw_fd(), GET_LINE as libc::c_ulong, &mut req) };
     if rc < 0 {
@@ -253,9 +257,9 @@ mod tests {
     }
 
     impl LineDrive for Fake {
-        fn request(&mut self, line: u32) -> Result<(), String> {
+        fn request(&mut self, line: u32, initial_high: bool) -> Result<(), String> {
             self.open = Some(line);
-            self.level = Some(false);
+            self.level = Some(initial_high);
             self.events.push(format!("request {line}"));
             Ok(())
         }
@@ -266,9 +270,9 @@ mod tests {
             Ok(())
         }
 
-        fn release(&mut self) {
+        fn release(&mut self, idle_high: bool) {
             if self.open.take().is_some() {
-                let _ = self.set(false);
+                let _ = self.set(idle_high);
                 self.events.push("release".into());
             }
         }
@@ -326,12 +330,15 @@ mod tests {
         let mut amp = AmpDrive::new(Fake::default());
         amp.set_invert(true);
         amp.set_line(Some(17));
+        assert_eq!(amp.line.level, Some(true), "инвертированный пин открывается выключенным (high)");
         amp.apply(false);
         assert_eq!(amp.line.level, Some(true));
         amp.apply(true);
         assert_eq!(amp.line.level, Some(false));
         amp.apply(false);
         assert_eq!(amp.line.level, Some(true));
+        amp.clear();
+        assert_eq!(amp.line.level, Some(true), "отпускание инвертированного пина держит усилитель выключенным");
     }
 
     #[test]

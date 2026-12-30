@@ -89,6 +89,9 @@ pub struct AppState {
     /// Id зон в холде тишины. Пишет тикер, читают пушер и zone_views.
     /// Замок не брать вместе со `store` или `reg`: сначала клон, потом следующий.
     pub(super) silence_holds: Arc<Mutex<HashSet<String>>>,
+    /// Текущее состояние выхода усилителя по node_id. Пишет тикер, читают ws/nodes,
+    /// чтобы на hello и при смене GPIO агент сразу получил SetAmpDrive без окна фолбэка.
+    pub(super) amp_drive: Arc<Mutex<HashMap<String, bool>>>,
     /// Последний релиз GitHub. `page` отдаёт запись моложе 5 минут.
     releases: Arc<ReleaseCache>,
     /// Узлы, которым ушла ApplyUpdate: id → версия в команде.
@@ -127,6 +130,7 @@ impl AppState {
             post_transfer_stop: default_post_transfer_stop(),
             transfer_wait: TRANSFER_WAIT_TIMEOUT,
             silence_holds: Arc::new(Mutex::new(HashSet::new())),
+            amp_drive: Arc::new(Mutex::new(HashMap::new())),
             releases: Arc::new(ReleaseCache::new()),
             updating: Arc::new(Mutex::new(HashMap::new())),
         }
